@@ -1,0 +1,960 @@
+/// Nuzzle compiler: flat AST arenas and recursive-descent parser.
+namespace nuzzle
+
+pub const EX_INT: u64 = 1
+pub const EX_BOOL: u64 = 2
+pub const EX_STR: u64 = 3
+pub const EX_VAR: u64 = 4
+pub const EX_UNARY: u64 = 5
+pub const EX_BINARY: u64 = 6
+pub const EX_CALL: u64 = 7
+
+pub const ST_LET: u64 = 1
+pub const ST_VAR: u64 = 2
+pub const ST_ASSIGN: u64 = 3
+pub const ST_IF: u64 = 4
+pub const ST_WHILE: u64 = 5
+pub const ST_FOR: u64 = 6
+pub const ST_BREAK: u64 = 7
+pub const ST_CONTINUE: u64 = 8
+pub const ST_RETURN: u64 = 9
+pub const ST_EXPR: u64 = 10
+pub const ST_BLOCK: u64 = 11
+
+pub struct Expr {
+    pub kind: u64
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub num: u64
+    pub text: str
+    pub start: u64
+    pub count: u64
+    pub ty: u64
+    pub line: u64
+    pub col: u64
+    pub length: u64
+}
+
+pub struct Stmt {
+    pub kind: u64
+    pub name: str
+    pub type_name: str
+    pub assign_op: u64
+    pub expr: u64
+    pub expr2: u64
+    pub body_start: u64
+    pub body_count: u64
+    pub branch_start: u64
+    pub branch_count: u64
+    pub else_start: u64
+    pub else_count: u64
+    pub ty: u64
+    pub slot: u64
+    pub slot2: u64
+    pub line: u64
+    pub col: u64
+    pub length: u64
+}
+
+@derive(Copy)
+pub struct Branch {
+    pub cond: u64
+    pub body_start: u64
+    pub body_count: u64
+}
+
+pub struct Param {
+    pub name: str
+    pub type_name: str
+    pub ty: u64
+    pub slot: u64
+    pub line: u64
+    pub col: u64
+    pub length: u64
+}
+
+pub struct FnDecl {
+    pub name: str
+    pub param_start: u64
+    pub param_count: u64
+    pub ret_ty: u64
+    pub ret_type_name: str
+    pub body_start: u64
+    pub body_count: u64
+    pub locals: u64
+    pub line: u64
+    pub col: u64
+    pub length: u64
+}
+
+pub struct Local {
+    pub name: str
+    pub ty: u64
+    pub mutable: bool
+    pub slot: u64
+    pub depth: u64
+    pub line: u64
+    pub col: u64
+}
+
+pub struct Compiler {
+    pub src: str
+    pub tokens: Vec<Token>
+    pub pos: u64
+    pub exprs: Vec<Expr>
+    pub eargs: Vec<u64>
+    pub stmts: Vec<Stmt>
+    pub body_ids: Vec<u64>
+    pub branches: Vec<Branch>
+    pub params: Vec<Param>
+    pub functions: Vec<FnDecl>
+    pub fn_map: Map<str, u64>
+    pub diags: Vec<Diag>
+    pub locals: Vec<Local>
+    pub depth: u64
+    pub next_slot: u64
+    pub max_slot: u64
+    pub loop_depth: u64
+    pub cur_ret_ty: u64
+}
+
+struct TypeSpec {
+    name: str
+    ty: u64
+    ok: bool
+}
+
+@derive(Copy)
+struct BlockRes {
+    start: u64
+    count: u64
+    ok: bool
+}
+
+fn zero_expr() -> Expr {
+    Expr { kind: 0, a: 0, b: 0, c: 0, num: 0, text: "", start: 0, count: 0, ty: TY_UNKNOWN, line: 1, col: 1, length: 1 }
+}
+
+fn zero_stmt() -> Stmt {
+    Stmt {
+        kind: 0, name: "", type_name: "", assign_op: 0, expr: NONE_ID, expr2: NONE_ID,
+        body_start: 0, body_count: 0, branch_start: 0, branch_count: 0,
+        else_start: 0, else_count: 0, ty: TY_UNKNOWN, slot: 0, slot2: 0,
+        line: 1, col: 1, length: 1,
+    }
+}
+
+pub fn new_compiler(src: str) -> Compiler {
+    let lexed = lex_source(src)
+    Compiler {
+        src: src.clone(),
+        tokens: lexed.tokens,
+        pos: 0,
+        exprs: [],
+        eargs: [],
+        stmts: [],
+        body_ids: [],
+        branches: [],
+        params: [],
+        functions: [],
+        fn_map: Map.new(),
+        diags: lexed.diags,
+        locals: [],
+        depth: 0,
+        next_slot: 0,
+        max_slot: 0,
+        loop_depth: 0,
+        cur_ret_ty: TY_VOID,
+    }
+}
+
+fn cur_kind(c: Compiler) -> u64 {
+    if c.pos < c.tokens.len() { c.tokens[c.pos].kind } else { TK_EOF }
+}
+
+fn peek_kind(c: Compiler, offset: u64) -> u64 {
+    let at = c.pos + offset
+    if at < c.tokens.len() { c.tokens[at].kind } else { TK_EOF }
+}
+
+fn cur_line(c: Compiler) -> u64 {
+    if c.pos < c.tokens.len() { c.tokens[c.pos].line } else { 1 }
+}
+
+fn cur_col(c: Compiler) -> u64 {
+    if c.pos < c.tokens.len() { c.tokens[c.pos].col } else { 1 }
+}
+
+fn cur_len(c: Compiler) -> u64 {
+    if c.pos < c.tokens.len() { c.tokens[c.pos].length } else { 1 }
+}
+
+fn cur_text(c: Compiler) -> str {
+    if c.pos < c.tokens.len() { c.tokens[c.pos].text.clone() } else { "" }
+}
+
+fn p_bump(mut c: Compiler) {
+    if c.pos + 1 < c.tokens.len() {
+        c.pos += 1
+    }
+}
+
+fn found_label(c: Compiler) -> str {
+    let k = cur_kind(c)
+    if k == TK_EOF {
+        "end of file"
+    } else {
+        let t = cur_text(c)
+        if t.len() == 0 { "this token" } else { "`$t`" }
+    }
+}
+
+fn perr_at(mut c: Compiler, code: str, message: str, hint: str, line: u64, col: u64, length: u64) {
+    c.diags.push(make_diag(code, message, hint, line, col, length))
+}
+
+fn perr(mut c: Compiler, code: str, message: str, hint: str) {
+    perr_at(mut c, code, message, hint, cur_line(c), cur_col(c), cur_len(c))
+}
+
+fn syntax_expected(mut c: Compiler, expected: str, hint: str) {
+    perr(mut c, "NUZ2000", "expected $expected, found ${found_label(c)}", hint)
+}
+
+fn expect_kind(mut c: Compiler, kind: u64, expected: str, hint: str) -> bool {
+    if cur_kind(c) == kind {
+        p_bump(mut c)
+        true
+    } else {
+        syntax_expected(mut c, expected, hint)
+        false
+    }
+}
+
+fn expect_ident(mut c: Compiler, what: str) -> str {
+    if cur_kind(c) == TK_IDENT {
+        let name = cur_text(c)
+        p_bump(mut c)
+        name
+    } else {
+        perr(mut c, "NUZ2000", "expected $what, found ${found_label(c)}", "names must start with a letter or `_` and contain only letters, digits, and `_`")
+        ""
+    }
+}
+
+fn parse_type_spec(mut c: Compiler) -> TypeSpec {
+    let k = cur_kind(c)
+    let known = k == TK_I64 || k == TK_U64 || k == TK_BOOL || k == TK_STR
+    if known {
+        let name = type_keyword_name(k)
+        p_bump(mut c)
+        TypeSpec { name: name, ty: type_tag_from_keyword(k), ok: true }
+    } else if k == TK_IDENT {
+        let name = cur_text(c)
+        p_bump(mut c)
+        TypeSpec { name: name, ty: TY_UNKNOWN, ok: true }
+    } else {
+        perr(mut c, "NUZ2000", "expected a type, found ${found_label(c)}", "write one of `i64`, `u64`, `bool`, or `str`")
+        TypeSpec { name: "", ty: TY_UNKNOWN, ok: false }
+    }
+}
+
+fn add_expr(mut c: Compiler, kind: u64, a: u64, b: u64, op: u64, num: u64, text: str, start: u64, count: u64, line: u64, col: u64, length: u64) -> u64 {
+    let id = c.exprs.len()
+    c.exprs.push(Expr {
+        kind: kind, a: a, b: b, c: op, num: num, text: text.clone(),
+        start: start, count: count, ty: TY_UNKNOWN, line: line, col: col, length: length,
+    })
+    id
+}
+
+fn make_binary(mut c: Compiler, op: u64, lhs: u64, rhs: u64, line: u64, col: u64, length: u64) -> u64 {
+    add_expr(mut c, EX_BINARY, lhs, rhs, op, 0, "", 0, 0, line, col, length)
+}
+
+fn parse_primary(mut c: Compiler) -> u64 {
+    let k = cur_kind(c)
+    let line = cur_line(c)
+    let col = cur_col(c)
+    let length = cur_len(c)
+    if k == TK_INT {
+        let value = c.tokens[c.pos].num
+        p_bump(mut c)
+        add_expr(mut c, EX_INT, 0, 0, 0, value, "", 0, 0, line, col, length)
+    } else if k == TK_TRUE || k == TK_FALSE {
+        let value: u64 = if k == TK_TRUE { 1 } else { 0 }
+        p_bump(mut c)
+        add_expr(mut c, EX_BOOL, 0, 0, 0, value, "", 0, 0, line, col, length)
+    } else if k == TK_STRING {
+        let text = cur_text(c)
+        p_bump(mut c)
+        add_expr(mut c, EX_STR, 0, 0, 0, 0, text, 0, 0, line, col, length)
+    } else if k == TK_IDENT {
+        let name = cur_text(c)
+        p_bump(mut c)
+        if cur_kind(c) == TK_LPAREN {
+            p_bump(mut c)
+            let args: Vec<u64> = []
+            if cur_kind(c) != TK_RPAREN {
+                while true {
+                    let arg = parse_expr(mut c)
+                    if arg == NONE_ID {
+                        return NONE_ID
+                    }
+                    args.push(arg)
+                    if cur_kind(c) == TK_COMMA {
+                        p_bump(mut c)
+                        if cur_kind(c) == TK_RPAREN {
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            if cur_kind(c) != TK_RPAREN {
+                perr(mut c, "NUZ2000", "expected `)` to close the call to `$name`, found ${found_label(c)}", "add `)`, or add `,` between arguments")
+                return NONE_ID
+            }
+            p_bump(mut c)
+            let arg_start = c.eargs.len()
+            for ai in 0..args.len() {
+                c.eargs.push(args[ai])
+            }
+            add_expr(mut c, EX_CALL, 0, 0, 0, 0, name, arg_start, args.len(), line, col, length)
+        } else {
+            add_expr(mut c, EX_VAR, 0, 0, 0, 0, name, 0, 0, line, col, length)
+        }
+    } else if k == TK_LPAREN {
+        p_bump(mut c)
+        let inner = parse_expr(mut c)
+        if inner == NONE_ID {
+            return NONE_ID
+        }
+        if cur_kind(c) != TK_RPAREN {
+            perr(mut c, "NUZ2000", "expected `)` to close this parenthesized expression, found ${found_label(c)}", "add the missing `)`")
+            return NONE_ID
+        }
+        p_bump(mut c)
+        inner
+    } else if k == TK_EOF {
+        perr(mut c, "NUZ2000", "expected an expression, found end of file", "the previous line ends before a value or closing delimiter")
+        NONE_ID
+    } else {
+        perr(mut c, "NUZ2000", "expected an expression, found ${found_label(c)}", "expressions are literals, names, calls, or combinations with operators")
+        NONE_ID
+    }
+}
+
+fn parse_unary(mut c: Compiler) -> u64 {
+    let k = cur_kind(c)
+    if k == TK_MINUS || k == TK_BANG || k == TK_TILDE {
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let operand = parse_unary(mut c)
+        if operand == NONE_ID {
+            return NONE_ID
+        }
+        add_expr(mut c, EX_UNARY, operand, 0, k, 0, "", 0, 0, line, col, length)
+    } else {
+        parse_primary(mut c)
+    }
+}
+
+fn parse_mul(mut c: Compiler) -> u64 {
+    let lhs = parse_unary(mut c)
+    if lhs == NONE_ID { return NONE_ID }
+    while cur_kind(c) == TK_STAR || cur_kind(c) == TK_SLASH || cur_kind(c) == TK_PERCENT {
+        let op = cur_kind(c)
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let rhs = parse_unary(mut c)
+        if rhs == NONE_ID { return NONE_ID }
+        lhs = make_binary(mut c, op, lhs, rhs, line, col, length)
+    }
+    lhs
+}
+
+fn parse_add(mut c: Compiler) -> u64 {
+    let lhs = parse_mul(mut c)
+    if lhs == NONE_ID { return NONE_ID }
+    while cur_kind(c) == TK_PLUS || cur_kind(c) == TK_MINUS {
+        let op = cur_kind(c)
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let rhs = parse_mul(mut c)
+        if rhs == NONE_ID { return NONE_ID }
+        lhs = make_binary(mut c, op, lhs, rhs, line, col, length)
+    }
+    lhs
+}
+
+fn parse_shift(mut c: Compiler) -> u64 {
+    let lhs = parse_add(mut c)
+    if lhs == NONE_ID { return NONE_ID }
+    while cur_kind(c) == TK_SHL || cur_kind(c) == TK_SHR {
+        let op = cur_kind(c)
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let rhs = parse_add(mut c)
+        if rhs == NONE_ID { return NONE_ID }
+        lhs = make_binary(mut c, op, lhs, rhs, line, col, length)
+    }
+    lhs
+}
+
+fn parse_comparison(mut c: Compiler) -> u64 {
+    let lhs = parse_shift(mut c)
+    if lhs == NONE_ID { return NONE_ID }
+    while cur_kind(c) == TK_LT || cur_kind(c) == TK_LE || cur_kind(c) == TK_GT || cur_kind(c) == TK_GE {
+        let op = cur_kind(c)
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let rhs = parse_shift(mut c)
+        if rhs == NONE_ID { return NONE_ID }
+        lhs = make_binary(mut c, op, lhs, rhs, line, col, length)
+    }
+    lhs
+}
+
+fn parse_equality(mut c: Compiler) -> u64 {
+    let lhs = parse_comparison(mut c)
+    if lhs == NONE_ID { return NONE_ID }
+    while cur_kind(c) == TK_EQ || cur_kind(c) == TK_NE {
+        let op = cur_kind(c)
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let rhs = parse_comparison(mut c)
+        if rhs == NONE_ID { return NONE_ID }
+        lhs = make_binary(mut c, op, lhs, rhs, line, col, length)
+    }
+    lhs
+}
+
+fn parse_bitand(mut c: Compiler) -> u64 {
+    let lhs = parse_equality(mut c)
+    if lhs == NONE_ID { return NONE_ID }
+    while cur_kind(c) == TK_AMP {
+        let op = cur_kind(c)
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let rhs = parse_equality(mut c)
+        if rhs == NONE_ID { return NONE_ID }
+        lhs = make_binary(mut c, op, lhs, rhs, line, col, length)
+    }
+    lhs
+}
+
+fn parse_bitxor(mut c: Compiler) -> u64 {
+    let lhs = parse_bitand(mut c)
+    if lhs == NONE_ID { return NONE_ID }
+    while cur_kind(c) == TK_CARET {
+        let op = cur_kind(c)
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let rhs = parse_bitand(mut c)
+        if rhs == NONE_ID { return NONE_ID }
+        lhs = make_binary(mut c, op, lhs, rhs, line, col, length)
+    }
+    lhs
+}
+
+fn parse_bitor(mut c: Compiler) -> u64 {
+    let lhs = parse_bitxor(mut c)
+    if lhs == NONE_ID { return NONE_ID }
+    while cur_kind(c) == TK_PIPE {
+        let op = cur_kind(c)
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let rhs = parse_bitxor(mut c)
+        if rhs == NONE_ID { return NONE_ID }
+        lhs = make_binary(mut c, op, lhs, rhs, line, col, length)
+    }
+    lhs
+}
+
+fn parse_and(mut c: Compiler) -> u64 {
+    let lhs = parse_bitor(mut c)
+    if lhs == NONE_ID { return NONE_ID }
+    while cur_kind(c) == TK_LAND {
+        let op = cur_kind(c)
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let rhs = parse_bitor(mut c)
+        if rhs == NONE_ID { return NONE_ID }
+        lhs = make_binary(mut c, op, lhs, rhs, line, col, length)
+    }
+    lhs
+}
+
+fn parse_or(mut c: Compiler) -> u64 {
+    let lhs = parse_and(mut c)
+    if lhs == NONE_ID { return NONE_ID }
+    while cur_kind(c) == TK_LOR {
+        let op = cur_kind(c)
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let rhs = parse_and(mut c)
+        if rhs == NONE_ID { return NONE_ID }
+        lhs = make_binary(mut c, op, lhs, rhs, line, col, length)
+    }
+    lhs
+}
+
+fn parse_expr(mut c: Compiler) -> u64 {
+    parse_or(mut c)
+}
+
+fn parse_block(mut c: Compiler) -> BlockRes {
+    if cur_kind(c) != TK_LBRACE {
+        perr(mut c, "NUZ2000", "expected `{` to start a block, found ${found_label(c)}", "blocks must be wrapped in `{` and `}`")
+        return BlockRes { start: 0, count: 0, ok: false }
+    }
+    p_bump(mut c)
+    let ids: Vec<u64> = []
+    while cur_kind(c) != TK_RBRACE && cur_kind(c) != TK_EOF {
+        if cur_kind(c) == TK_SEMI {
+            p_bump(mut c)
+        } else {
+            let sid = parse_stmt(mut c)
+            if sid == NONE_ID {
+                return BlockRes { start: 0, count: 0, ok: false }
+            }
+            ids.push(sid)
+            if cur_kind(c) == TK_SEMI {
+                p_bump(mut c)
+            }
+        }
+    }
+    if cur_kind(c) == TK_EOF {
+        perr(mut c, "NUZ2000", "expected `}` to close this block, found end of file", "add the missing `}`")
+        return BlockRes { start: 0, count: 0, ok: false }
+    }
+    p_bump(mut c)
+    let start = c.body_ids.len()
+    for i in 0..ids.len() {
+        c.body_ids.push(ids[i])
+    }
+    BlockRes { start: start, count: ids.len(), ok: true }
+}
+
+fn parse_if(mut c: Compiler) -> u64 {
+    let line = cur_line(c)
+    let col = cur_col(c)
+    let length = cur_len(c)
+    p_bump(mut c)
+    let cond = parse_expr(mut c)
+    if cond == NONE_ID { return NONE_ID }
+    let first = parse_block(mut c)
+    if !first.ok { return NONE_ID }
+    let branch_start = c.branches.len()
+    c.branches.push(Branch { cond: cond, body_start: first.start, body_count: first.count })
+    let else_start: u64 = 0
+    let else_count: u64 = 0
+    while cur_kind(c) == TK_ELSE {
+        p_bump(mut c)
+        if cur_kind(c) == TK_IF {
+            p_bump(mut c)
+            let next_cond = parse_expr(mut c)
+            if next_cond == NONE_ID { return NONE_ID }
+            let next_block = parse_block(mut c)
+            if !next_block.ok { return NONE_ID }
+            c.branches.push(Branch { cond: next_cond, body_start: next_block.start, body_count: next_block.count })
+        } else {
+            let else_block = parse_block(mut c)
+            if !else_block.ok { return NONE_ID }
+            else_start = else_block.start
+            else_count = else_block.count
+            break
+        }
+    }
+    let branch_count = c.branches.len() - branch_start
+    let sid = c.stmts.len()
+    c.stmts.push(Stmt {
+        kind: ST_IF, name: "", type_name: "", assign_op: 0, expr: NONE_ID, expr2: NONE_ID,
+        body_start: 0, body_count: 0, branch_start: branch_start, branch_count: branch_count,
+        else_start: else_start, else_count: else_count, ty: TY_UNKNOWN, slot: 0, slot2: 0,
+        line: line, col: col, length: length,
+    })
+    sid
+}
+
+fn parse_while(mut c: Compiler) -> u64 {
+    let line = cur_line(c)
+    let col = cur_col(c)
+    let length = cur_len(c)
+    p_bump(mut c)
+    let cond = parse_expr(mut c)
+    if cond == NONE_ID { return NONE_ID }
+    let body = parse_block(mut c)
+    if !body.ok { return NONE_ID }
+    let sid = c.stmts.len()
+    c.stmts.push(Stmt {
+        kind: ST_WHILE, name: "", type_name: "", assign_op: 0, expr: cond, expr2: NONE_ID,
+        body_start: body.start, body_count: body.count, branch_start: 0, branch_count: 0,
+        else_start: 0, else_count: 0, ty: TY_UNKNOWN, slot: 0, slot2: 0,
+        line: line, col: col, length: length,
+    })
+    sid
+}
+
+fn parse_for(mut c: Compiler) -> u64 {
+    let kw_line = cur_line(c)
+    let kw_col = cur_col(c)
+    let kw_len = cur_len(c)
+    p_bump(mut c)
+    let name = expect_ident(mut c, "a loop variable name after `for`")
+    if name.len() == 0 { return NONE_ID }
+    if cur_kind(c) != TK_IN {
+        syntax_expected(mut c, "`in` after the loop variable", "write `for i in 0..n { ... }`")
+        return NONE_ID
+    }
+    p_bump(mut c)
+    let start_expr = parse_expr(mut c)
+    if start_expr == NONE_ID { return NONE_ID }
+    let next = cur_kind(c)
+    if next != TK_DOTDOT && next != TK_DOTDOTEQ {
+        syntax_expected(mut c, "`..` or `..=` in the `for` range", "write `for i in 0..n { ... }` for an exclusive range, or `0..=n` to include `n`")
+        return NONE_ID
+    }
+    let inclusive: u64 = if next == TK_DOTDOTEQ { 1 } else { 0 }
+    p_bump(mut c)
+    let end_expr = parse_expr(mut c)
+    if end_expr == NONE_ID { return NONE_ID }
+    let body = parse_block(mut c)
+    if !body.ok { return NONE_ID }
+    let sid = c.stmts.len()
+    c.stmts.push(Stmt {
+        kind: ST_FOR, name: name, type_name: "", assign_op: inclusive, expr: start_expr, expr2: end_expr,
+        body_start: body.start, body_count: body.count, branch_start: 0, branch_count: 0,
+        else_start: 0, else_count: 0, ty: TY_UNKNOWN, slot: 0, slot2: 0,
+        line: kw_line, col: kw_col, length: kw_len,
+    })
+    sid
+}
+
+fn compound_base(op: u64) -> u64 {
+    if op == TK_PLUSEQ { TK_PLUS } else if op == TK_MINUSEQ { TK_MINUS } else if op == TK_STAREQ { TK_STAR } else if op == TK_SLASHEQ { TK_SLASH } else if op == TK_PERCENTEQ { TK_PERCENT } else if op == TK_AMPEQ { TK_AMP } else if op == TK_PIPEEQ { TK_PIPE } else if op == TK_CARETEQ { TK_CARET } else if op == TK_SHLEQ { TK_SHL } else if op == TK_SHREQ { TK_SHR } else { 0 }
+}
+
+fn is_assign_start(k: u64) -> bool {
+    k == TK_ASSIGN || k == TK_PLUSEQ || k == TK_MINUSEQ || k == TK_STAREQ || k == TK_SLASHEQ || k == TK_PERCENTEQ || k == TK_AMPEQ || k == TK_PIPEEQ || k == TK_CARETEQ || k == TK_SHLEQ || k == TK_SHREQ
+}
+
+fn parse_let(mut c: Compiler, is_var: bool) -> u64 {
+    p_bump(mut c)
+    let line = cur_line(c)
+    let col = cur_col(c)
+    let length = cur_len(c)
+    let name = expect_ident(mut c, if is_var { "a variable name after `var`" } else { "a variable name after `let`" })
+    if name.len() == 0 { return NONE_ID }
+    let type_name = ""
+    let declared_ty: u64 = 0
+    if cur_kind(c) == TK_COLON {
+        p_bump(mut c)
+        let spec = parse_type_spec(mut c)
+        if !spec.ok { return NONE_ID }
+        type_name = spec.name
+        declared_ty = spec.ty
+    }
+    if cur_kind(c) != TK_ASSIGN {
+        syntax_expected(mut c, "`=` after the variable name", "write `let name = value` or `var name: i64 = value`")
+        return NONE_ID
+    }
+    p_bump(mut c)
+    let init = parse_expr(mut c)
+    if init == NONE_ID { return NONE_ID }
+    let sid = c.stmts.len()
+    c.stmts.push(Stmt {
+        kind: if is_var { ST_VAR } else { ST_LET }, name: name, type_name: type_name, assign_op: 0,
+        expr: init, expr2: NONE_ID, body_start: 0, body_count: 0, branch_start: 0, branch_count: 0,
+        else_start: 0, else_count: 0, ty: declared_ty, slot: 0, slot2: 0,
+        line: line, col: col, length: length,
+    })
+    sid
+}
+
+fn parse_assign_stmt(mut c: Compiler) -> u64 {
+    let line = cur_line(c)
+    let col = cur_col(c)
+    let length = cur_len(c)
+    let name = expect_ident(mut c, "a variable name on the left of `=`")
+    if name.len() == 0 { return NONE_ID }
+    let op_tok = cur_kind(c)
+    let is_compound = is_assign_start(op_tok) && op_tok != TK_ASSIGN
+    let base_op = if is_compound { compound_base(op_tok) } else { 0 }
+    p_bump(mut c)
+    let rhs = parse_expr(mut c)
+    if rhs == NONE_ID { return NONE_ID }
+    let sid = c.stmts.len()
+    c.stmts.push(Stmt {
+        kind: ST_ASSIGN, name: name, type_name: "", assign_op: base_op, expr: rhs, expr2: NONE_ID,
+        body_start: 0, body_count: 0, branch_start: 0, branch_count: 0,
+        else_start: 0, else_count: 0, ty: TY_UNKNOWN, slot: 0, slot2: 0,
+        line: line, col: col, length: length,
+    })
+    sid
+}
+
+fn starts_statement(k: u64) -> bool {
+    k == TK_LET || k == TK_VAR || k == TK_IF || k == TK_WHILE || k == TK_FOR || k == TK_BREAK || k == TK_CONTINUE || k == TK_RETURN
+}
+
+fn parse_return(mut c: Compiler) -> u64 {
+    let line = cur_line(c)
+    let col = cur_col(c)
+    let length = cur_len(c)
+    p_bump(mut c)
+    let next = cur_kind(c)
+    let value: u64 = if next == TK_RBRACE || next == TK_SEMI || next == TK_EOF || starts_statement(next) {
+        NONE_ID
+    } else {
+        let e = parse_expr(mut c)
+        if e == NONE_ID { return NONE_ID }
+        e
+    }
+    let sid = c.stmts.len()
+    c.stmts.push(Stmt {
+        kind: ST_RETURN, name: "", type_name: "", assign_op: 0, expr: value, expr2: NONE_ID,
+        body_start: 0, body_count: 0, branch_start: 0, branch_count: 0,
+        else_start: 0, else_count: 0, ty: TY_UNKNOWN, slot: 0, slot2: 0,
+        line: line, col: col, length: length,
+    })
+    sid
+}
+
+fn parse_stmt(mut c: Compiler) -> u64 {
+    let k = cur_kind(c)
+    if k == TK_LET {
+        parse_let(mut c, false)
+    } else if k == TK_VAR {
+        parse_let(mut c, true)
+    } else if k == TK_IF {
+        parse_if(mut c)
+    } else if k == TK_WHILE {
+        parse_while(mut c)
+    } else if k == TK_FOR {
+        parse_for(mut c)
+    } else if k == TK_BREAK || k == TK_CONTINUE {
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        p_bump(mut c)
+        let sid = c.stmts.len()
+        c.stmts.push(Stmt {
+            kind: if k == TK_BREAK { ST_BREAK } else { ST_CONTINUE }, name: "", type_name: "", assign_op: 0,
+            expr: NONE_ID, expr2: NONE_ID, body_start: 0, body_count: 0, branch_start: 0, branch_count: 0,
+            else_start: 0, else_count: 0, ty: TY_UNKNOWN, slot: 0, slot2: 0,
+            line: line, col: col, length: length,
+        })
+        sid
+    } else if k == TK_RETURN {
+        parse_return(mut c)
+    } else if k == TK_LBRACE {
+        let line = cur_line(c)
+        let col = cur_col(c)
+        let length = cur_len(c)
+        let body = parse_block(mut c)
+        if !body.ok { return NONE_ID }
+        let sid = c.stmts.len()
+        c.stmts.push(Stmt {
+            kind: ST_BLOCK, name: "", type_name: "", assign_op: 0, expr: NONE_ID, expr2: NONE_ID,
+            body_start: body.start, body_count: body.count, branch_start: 0, branch_count: 0,
+            else_start: 0, else_count: 0, ty: TY_UNKNOWN, slot: 0, slot2: 0,
+            line: line, col: col, length: length,
+        })
+        sid
+    } else if k == TK_IDENT {
+        if is_assign_start(peek_kind(c, 1)) {
+            parse_assign_stmt(mut c)
+        } else {
+            let line = cur_line(c)
+            let col = cur_col(c)
+            let length = cur_len(c)
+            let e = parse_expr(mut c)
+            if e == NONE_ID { return NONE_ID }
+            let sid = c.stmts.len()
+            c.stmts.push(Stmt {
+                kind: ST_EXPR, name: "", type_name: "", assign_op: 0, expr: e, expr2: NONE_ID,
+                body_start: 0, body_count: 0, branch_start: 0, branch_count: 0,
+                else_start: 0, else_count: 0, ty: TY_UNKNOWN, slot: 0, slot2: 0,
+                line: line, col: col, length: length,
+            })
+            sid
+        }
+    } else {
+        let hint = if k == TK_ELSE {
+            "`else` must come directly after the closing `}` of an `if` block"
+        } else if k == TK_RPAREN || k == TK_RBRACE {
+            "check for an extra closing delimiter before this point"
+        } else {
+            "statements start with `let`, `var`, `if`, `while`, `for`, `return`, `break`, `continue`, or a function call"
+        }
+        perr(mut c, "NUZ2000", "expected a statement, found ${found_label(c)}", hint)
+        NONE_ID
+    }
+}
+
+fn parse_fn(mut c: Compiler) -> bool {
+    p_bump(mut c)
+    let line = cur_line(c)
+    let col = cur_col(c)
+    let length = cur_len(c)
+    let name = expect_ident(mut c, "a function name after `fn`")
+    if name.len() == 0 { return false }
+    if cur_kind(c) != TK_LPAREN {
+        syntax_expected(mut c, "`(` after the function name", "write `fn name(a: i64) -> i64 { ... }`")
+        return false
+    }
+    p_bump(mut c)
+    let param_start = c.params.len()
+    if cur_kind(c) != TK_RPAREN {
+        while true {
+            let p_line = cur_line(c)
+            let p_col = cur_col(c)
+            let p_len = cur_len(c)
+            let p_name = expect_ident(mut c, "a parameter name")
+            if p_name.len() == 0 { return false }
+            if cur_kind(c) != TK_COLON {
+                syntax_expected(mut c, "`:` after the parameter name", "write each parameter as `name: type`, for example `n: i64`")
+                return false
+            }
+            p_bump(mut c)
+            let spec = parse_type_spec(mut c)
+            if !spec.ok { return false }
+            c.params.push(Param { name: p_name, type_name: spec.name, ty: spec.ty, slot: 0, line: p_line, col: p_col, length: p_len })
+            if cur_kind(c) == TK_COMMA {
+                p_bump(mut c)
+                if cur_kind(c) == TK_RPAREN {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+    }
+    if cur_kind(c) != TK_RPAREN {
+        perr(mut c, "NUZ2000", "expected `)` to close the parameter list of `$name`, found ${found_label(c)}", "add `)`, or add `,` between parameters")
+        return false
+    }
+    p_bump(mut c)
+    let param_count = c.params.len() - param_start
+    let ret_ty: u64 = TY_VOID
+    let ret_name = ""
+    if cur_kind(c) == TK_ARROW {
+        p_bump(mut c)
+        let spec = parse_type_spec(mut c)
+        if !spec.ok { return false }
+        ret_ty = spec.ty
+        ret_name = spec.name
+    }
+    if cur_kind(c) != TK_LBRACE {
+        syntax_expected(mut c, "`{` to start the function body", "write the function body inside `{ ... }`")
+        return false
+    }
+    p_bump(mut c)
+    let body_ids: Vec<u64> = []
+    while cur_kind(c) != TK_RBRACE && cur_kind(c) != TK_EOF {
+        if cur_kind(c) == TK_SEMI {
+            p_bump(mut c)
+        } else {
+            let sid = parse_stmt(mut c)
+            if sid == NONE_ID { return false }
+            body_ids.push(sid)
+            if cur_kind(c) == TK_SEMI {
+                p_bump(mut c)
+            }
+        }
+    }
+    if cur_kind(c) == TK_EOF {
+        perr(mut c, "NUZ2000", "expected `}` to close the body of `$name`, found end of file", "add the missing `}`")
+        return false
+    }
+    p_bump(mut c)
+    let body_start = c.body_ids.len()
+    for i in 0..body_ids.len() {
+        c.body_ids.push(body_ids[i])
+    }
+    let body_count = body_ids.len()
+    c.functions.push(FnDecl {
+        name: name, param_start: param_start, param_count: param_count, ret_ty: ret_ty,
+        ret_type_name: ret_name, body_start: body_start, body_count: body_count, locals: 0,
+        line: line, col: col, length: length,
+    })
+    true
+}
+
+fn sync_to_fn(mut c: Compiler) {
+    let depth: u64 = 0
+    while cur_kind(c) != TK_EOF {
+        let k = cur_kind(c)
+        if k == TK_FN && depth == 0 {
+            return
+        }
+        if k == TK_LBRACE {
+            depth += 1
+        } else if k == TK_RBRACE {
+            if depth > 0 { depth -= 1 }
+        }
+        p_bump(mut c)
+    }
+}
+
+pub fn parse_program(mut c: Compiler) {
+    while cur_kind(c) != TK_EOF {
+        if cur_kind(c) == TK_FN {
+            let before = c.diags.len()
+            let ok = parse_fn(mut c)
+            if !ok || c.diags.len() > before {
+                sync_to_fn(mut c)
+            }
+        } else {
+            perr(mut c, "NUZ2000", "expected `fn` at top level, found ${found_label(c)}", "put all functions at top level; every function starts with `fn name(...)`")
+            p_bump(mut c)
+            sync_to_fn(mut c)
+        }
+    }
+}
+
+test "parser builds functions and control flow" {
+    let c = new_compiler("fn add(a: i64, b: i64) -> i64 { if a > b { return a } else { return b } } fn main() -> i64 { var i = 0 while i < 3 { i += 1 } return add(i, 2) }")
+    parse_program(mut c)
+    assert c.diags.len() == 0
+    assert c.functions.len() == 2
+    assert c.functions[0].name == "add"
+    assert c.functions[0].param_count == 2
+    assert c.functions[1].name == "main"
+    assert c.functions[1].body_count == 3
+}
+
+test "parser reports one syntax error per broken function and recovers" {
+    let c = new_compiler("fn broken( -> i64 { return 1 } fn ok() -> i64 { return 2 }")
+    parse_program(mut c)
+    assert c.diags.len() == 1
+    assert c.diags[0].code == "NUZ2000"
+    assert c.functions.len() == 1
+    assert c.functions[0].name == "ok"
+}
