@@ -1,0 +1,332 @@
+/// Nuzzle compiler command-line interface.
+namespace nuzzle
+
+const VERSION: str = "26.1.0.10"
+
+fn usage_text() -> str {
+    "Nuzzle $VERSION - a fast native language built for AI agents\n\nUSAGE:\n    nuz <command> [options] <file.nuz|file.nuzzle> [-- program-args]\n\nCOMMANDS:\n    check     Parse and type-check a file\n    build     Compile a file to a static x86-64 Linux executable\n    run       Compile and run a file immediately\n    version   Print version information\n    help      Show this help\n\nOPTIONS:\n    -o, --output <path>   Output path for build (default: source name without extension)\n        --json            Machine-readable diagnostics on stdout\n    -h, --help            Show this help\n\nBoth `.nuz` and `.nuzzle` files are accepted.\n"
+}
+
+fn version_text() -> str {
+    "nuzzle $VERSION (x86-64 linux, direct ELF emitter, written in Blood)\n"
+}
+
+fn has_nuz_ext(path: str) -> bool {
+    path.ends_with(".nuz") || path.ends_with(".nuzzle")
+}
+
+fn source_stem(path: str) -> str {
+    let base_start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            base_start = i + 1
+        }
+    }
+    let base = path[base_start..path.len()].clone()
+    let dot = base.len()
+    for i in 0..base.len() {
+        if base.byte(i) == '.' && dot == base.len() {
+            dot = i
+        }
+    }
+    let stem = base[0..dot].clone()
+    if stem.len() == 0 { "a.out" } else { stem }
+}
+
+fn source_line(src: str, line_no: u64) -> str {
+    let line: u64 = 1
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < src.len() && line < line_no {
+        if src.byte(i) == '\n' {
+            line += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if line < line_no { return "" }
+    let end = start
+    while end < src.len() && src.byte(end) != '\n' {
+        end += 1
+    }
+    if end > start && src.byte(end - 1) == '\r' {
+        end -= 1
+    }
+    src[start..end].clone()
+}
+
+fn render_diags(src: str, path: str, diags: Vec<Diag>) -> str {
+    let out = ""
+    for i in 0..diags.len() {
+        let code = diags[i].code.clone()
+        let message = diags[i].message.clone()
+        let hint = diags[i].hint.clone()
+        let line_no = diags[i].line
+        let col = diags[i].col
+        let length = if diags[i].length == 0 { 1 } else { diags[i].length }
+        let text = source_line(src, line_no)
+        out.push("error[$code]: $message\n")
+        out.push("  --> $path:$line_no:$col\n")
+        out.push("   |\n")
+        out.push("$line_no | $text\n")
+        out.push("   | ")
+        let pad: u64 = if col > 1 { col - 1 } else { 0 }
+        for j in 0..pad {
+            out.push(" ")
+        }
+        for j in 0..length {
+            out.push("^")
+        }
+        out.push("\n")
+        if hint.len() > 0 {
+            out.push("   = help: $hint\n")
+        }
+        if i + 1 < diags.len() {
+            out.push("\n")
+        }
+    }
+    out
+}
+
+fn json_escape(s: str) -> str {
+    let out = ""
+    let chunk: u64 = 0
+    let hex = "0123456789abcdef"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b < 32 {
+            if i > chunk {
+                out.push(s[chunk..i])
+            }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else {
+                let hi = (b >> 4) & 15
+                let lo = b & 15
+                out.push("\\u00")
+                out.push(hex[hi..hi + 1])
+                out.push(hex[lo..lo + 1])
+            }
+            chunk = i + 1
+        }
+    }
+    if chunk < s.len() {
+        out.push(s[chunk..s.len()])
+    }
+    out
+}
+
+fn render_json(ok: bool, diags: Vec<Diag>) -> str {
+    if ok {
+        return "{\"ok\":true,\"diagnostics\":[]}"
+    }
+    let out = "{\"ok\":false,\"diagnostics\":["
+    for i in 0..diags.len() {
+        if i > 0 { out.push(",") }
+        let code = json_escape(diags[i].code.clone())
+        let message = json_escape(diags[i].message.clone())
+        let hint = json_escape(diags[i].hint.clone())
+        out.push("{\"severity\":\"error\",\"code\":\"$code\",\"message\":\"$message\",\"line\":${diags[i].line},\"column\":${diags[i].col},\"length\":${diags[i].length},\"hint\":\"$hint\"}")
+    }
+    out.push("]}")
+    out
+}
+
+fn write_executable(path: str, bytes: [u8]) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let raw = std.os.into_raw(move fd)
+    std.os.write_raw_all(raw, bytes)?
+    std.os.fchmod(raw, 493)?
+    std.os.close(move std.os.from_raw(raw))?
+}
+
+fn report_failure(src: str, path: str, diags: Vec<Diag>, json: bool) needs { std.sys.Stdio } {
+    if json {
+        let text = render_json(false, diags)
+        let line = "${text}\n"
+        let _ = try { std.sys.Stdio.write_out(line)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        let rendered = render_diags(src, path, diags)
+        std.sys.Stdio.eprintln(rendered)
+        let count = diags.len()
+        if count == 1 {
+            std.sys.Stdio.eprintln("error: 1 error found; no binary was written")
+        } else {
+            std.sys.Stdio.eprintln("error: $count errors found; no binary was written")
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    try {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.eprintln(usage_text())
+            return 2
+        }
+        let cmd = args[0].clone()
+        if cmd == "version" || cmd == "--version" || cmd == "-V" {
+            std.sys.Stdio.write_out(version_text())?
+            return 0
+        }
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            std.sys.Stdio.write_out(usage_text())?
+            return 0
+        }
+        if cmd != "check" && cmd != "build" && cmd != "run" {
+            std.sys.Stdio.eprintln("error: unknown command `$cmd`")
+            std.sys.Stdio.eprintln("run `nuz help` to see the available commands")
+            return 2
+        }
+        let json = false
+        let out_path = ""
+        let file = ""
+        let extra: Vec<str> = []
+        let after_dash = false
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i].clone()
+            if after_dash {
+                extra.push(a)
+            } else if a == "--" {
+                after_dash = true
+            } else if a == "--json" {
+                json = true
+            } else if a == "-h" || a == "--help" {
+                std.sys.Stdio.write_out(usage_text())?
+                return 0
+            } else if a == "-o" || a == "--output" {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("error: option `$a` needs a path after it")
+                    return 2
+                }
+                i += 1
+                out_path = args[i].clone()
+            } else if a.starts_with("--output=") {
+                out_path = a[9..a.len()].clone()
+            } else if a.starts_with("-") {
+                std.sys.Stdio.eprintln("error: unknown option `$a`")
+                return 2
+            } else if file.len() == 0 {
+                file = a
+            } else if cmd == "run" {
+                std.sys.Stdio.eprintln("error: program arguments must come after `--`")
+                return 2
+            } else {
+                std.sys.Stdio.eprintln("error: unexpected argument `$a`")
+                return 2
+            }
+            i += 1
+        }
+        if file.len() == 0 {
+            std.sys.Stdio.eprintln("error: missing input file")
+            std.sys.Stdio.eprintln("usage: nuz $cmd [options] <file.nuz|file.nuzzle>")
+            return 2
+        }
+        if !has_nuz_ext(file) {
+            std.sys.Stdio.eprintln("error: Nuzzle source files must end in `.nuz` or `.nuzzle`, got `$file`")
+            return 2
+        }
+        if out_path.len() > 0 && cmd != "build" {
+            std.sys.Stdio.eprintln("error: `-o` is only valid with `build`")
+            return 2
+        }
+        if extra.len() > 0 && cmd != "run" {
+            std.sys.Stdio.eprintln("error: unexpected program arguments after `--`")
+            return 2
+        }
+        let source = std.sys.Fs.read_text(file)?
+        let result = compile_source(source)
+        if !result.ok {
+            report_failure(source, file, result.diags, json)
+            return 1
+        }
+        if cmd == "check" {
+            if json {
+                let text = "${render_json(true, result.diags)}\n"
+                std.sys.Stdio.write_out(text)?
+            } else {
+                std.sys.Stdio.write_out("ok: $file is valid\n")?
+            }
+            return 0
+        }
+        if cmd == "build" {
+            let target = if out_path.len() > 0 { out_path.clone() } else { source_stem(file) }
+            write_executable(target, result.binary)?
+            if json {
+                let escaped = json_escape(target)
+                let text = "{\"ok\":true,\"diagnostics\":[],\"output\":\"$escaped\",\"bytes\":${result.binary.len()}}\n"
+                std.sys.Stdio.write_out(text)?
+            } else {
+                std.sys.Stdio.write_out("built $target (${result.binary.len()} bytes, static x86-64 ELF)\n")?
+            }
+            return 0
+        }
+        // run: write a temporary executable, inherit the terminal streams, and clean up.
+        let tmp = "/tmp/nuz-run-${std.perf.now_ns()}.bin"
+        write_executable(tmp, result.binary)?
+        let run_cmd = std.sys.command(tmp)
+        for j in 0..extra.len() {
+            run_cmd.args.push(extra[j].clone())
+        }
+        run_cmd.stdout = .Inherit
+        run_cmd.stderr = .Inherit
+        let run_out = std.sys.Process.run_status(run_cmd)?
+        std.os.unlink_bytes_quiet(tmp)
+        let code: u8 = 1
+        if run_out.status is .Code(c) {
+            code = c
+        }
+        code
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("error: I/O operation failed for `$path`: $kind")
+            1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: the input is not valid UTF-8")
+            1
+        },
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("error: system call failed with errno $code")
+            1
+        },
+    }
+}
+
+test "source names and extensions" {
+    assert has_nuz_ext("hello.nuz")
+    assert has_nuz_ext("a/b/hello.nuzzle")
+    assert !has_nuz_ext("hello.txt")
+    assert source_stem("hello.nuz") == "hello"
+    assert source_stem("examples/fib.nuzzle") == "fib"
+    assert source_stem("Makefile") == "Makefile"
+}
+
+test "diagnostic renderer shows span and help" {
+    let src = "fn main() -> i64 {\n    return missing\n}\n"
+    let r = compile_source(src)
+    assert !r.ok
+    let text = render_diags(src, "bad.nuz", r.diags)
+    assert text.contains("error[NUZ3002]: undefined variable `missing`")
+    assert text.contains("bad.nuz:2:12")
+    assert text.contains("return missing")
+    assert text.contains("^^^^^^^")
+}
+
+test "json renderer escapes strings" {
+    let diags: Vec<Diag> = [make_diag("NUZ9999", "say \"hi\"\nnow", "a\\b", 3, 7, 2)]
+    let j = render_json(false, diags)
+    assert j.contains("\"line\":3,\"column\":7,\"length\":2")
+    assert j.contains("say \\\"hi\\\"\\nnow")
+    assert render_json(true, []) == "{\"ok\":true,\"diagnostics\":[]}"
+}
