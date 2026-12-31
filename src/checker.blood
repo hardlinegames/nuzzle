@@ -1,0 +1,988 @@
+/// Nuzzle compiler: name resolution, type checking, and control-flow checks.
+namespace nuzzle
+
+fn is_int_ty(t: u64) -> bool {
+    t == TY_I64 || t == TY_U64 || t == TY_LIT
+}
+
+fn is_builtin(name: str) -> bool {
+    name == "print" || name == "println" || name == "len"
+}
+
+fn op_text(op: u64) -> str {
+    if op == TK_PLUS { "+" } else if op == TK_MINUS { "-" } else if op == TK_STAR { "*" } else if op == TK_SLASH { "/" } else if op == TK_PERCENT { "%" } else if op == TK_AMP { "&" } else if op == TK_PIPE { "|" } else if op == TK_CARET { "^" } else if op == TK_SHL { "<<" } else if op == TK_SHR { ">>" } else if op == TK_EQ { "==" } else if op == TK_NE { "!=" } else if op == TK_LT { "<" } else if op == TK_LE { "<=" } else if op == TK_GT { ">" } else if op == TK_GE { ">=" } else if op == TK_LAND { "&&" } else if op == TK_LOR { "||" } else { "?" }
+}
+
+fn cerr_at(mut c: Compiler, code: str, message: str, hint: str, line: u64, col: u64, length: u64) {
+    c.diags.push(make_diag(code, message, hint, line, col, length))
+}
+
+fn cerr_expr(mut c: Compiler, eid: u64, code: str, message: str, hint: str) {
+    if eid == NONE_ID {
+        cerr_at(mut c, code, message, hint, 1, 1, 1)
+    } else {
+        let line = c.exprs[eid].line
+        let col = c.exprs[eid].col
+        let length = c.exprs[eid].length
+        cerr_at(mut c, code, message, hint, line, col, length)
+    }
+}
+
+fn cerr_stmt(mut c: Compiler, sid: u64, code: str, message: str, hint: str) {
+    let line = c.stmts[sid].line
+    let col = c.stmts[sid].col
+    let length = c.stmts[sid].length
+    cerr_at(mut c, code, message, hint, line, col, length)
+}
+
+fn expr_type(c: Compiler, eid: u64) -> u64 {
+    if eid == NONE_ID { TY_UNKNOWN } else { c.exprs[eid].ty }
+}
+
+/// Integer literals adopt the type of the surrounding expression.
+fn adopt_lit(mut c: Compiler, eid: u64, target: u64) {
+    if eid == NONE_ID { return }
+    if c.exprs[eid].ty != TY_LIT { return }
+    let kind = c.exprs[eid].kind
+    let a = c.exprs[eid].a
+    let b = c.exprs[eid].b
+    c.exprs[eid].ty = target
+    if kind == EX_BINARY {
+        adopt_lit(mut c, a, target)
+        adopt_lit(mut c, b, target)
+    } else if kind == EX_UNARY {
+        adopt_lit(mut c, a, target)
+    }
+}
+
+fn lookup_local(c: Compiler, name: str) -> Option<u64> {
+    let i = c.locals.len()
+    while i > 0 {
+        i -= 1
+        if c.locals[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn edit_distance(a: str, b: str) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    if n == 0 { return m }
+    if m == 0 { return n }
+    let prev: Vec<u64> = []
+    let cur: Vec<u64> = []
+    for j in 0..=m {
+        prev.push(j)
+    }
+    for i in 1..=n {
+        cur.clear()
+        cur.push(i)
+        for j in 1..=m {
+            let cost: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let del = prev[j] + 1
+            let ins = cur[j - 1] + 1
+            let sub = prev[j - 1] + cost
+            let best = del
+            if ins < best { best = ins }
+            if sub < best { best = sub }
+            cur.push(best)
+        }
+        for j in 0..=m {
+            prev[j] = cur[j]
+        }
+    }
+    prev[m]
+}
+
+fn close_threshold(len: u64) -> u64 {
+    if len <= 3 { 1 } else if len <= 6 { 2 } else { 3 }
+}
+
+fn closest_local(c: Compiler, name: str) -> str {
+    let best = ""
+    let best_d: u64 = close_threshold(name.len()) + 1
+    for i in 0..c.locals.len() {
+        let d = edit_distance(name, c.locals[i].name)
+        if d < best_d && d <= close_threshold(name.len()) {
+            best_d = d
+            best = c.locals[i].name.clone()
+        }
+    }
+    best
+}
+
+fn closest_function(c: Compiler, name: str) -> str {
+    let best = ""
+    let best_d: u64 = close_threshold(name.len()) + 1
+    let limit = close_threshold(name.len())
+    for i in 0..c.functions.len() {
+        let d = edit_distance(name, c.functions[i].name)
+        if d < best_d && d <= limit {
+            best_d = d
+            best = c.functions[i].name.clone()
+        }
+    }
+    if edit_distance(name, "print") <= limit && edit_distance(name, "print") < best_d {
+        best_d = edit_distance(name, "print")
+        best = "print"
+    }
+    if edit_distance(name, "println") <= limit && edit_distance(name, "println") < best_d {
+        best_d = edit_distance(name, "println")
+        best = "println"
+    }
+    if edit_distance(name, "len") <= limit && edit_distance(name, "len") < best_d {
+        best = "len"
+    }
+    best
+}
+
+fn did_you_mean(candidate: str) -> str {
+    if candidate.len() > 0 { "did you mean `$candidate`?" } else { "" }
+}
+
+fn declare_local(mut c: Compiler, name: str, ty: u64, mutable: bool, depth: u64, line: u64, col: u64, length: u64) -> u64 {
+    let count = c.locals.len()
+    for i in 0..count {
+        if c.locals[i].depth == depth && c.locals[i].name == name {
+            let old_line = c.locals[i].line
+            cerr_at(mut c, "NUZ3001", "variable `$name` is already declared in this scope", "use a new name, or assign to the existing variable declared at line $old_line", line, col, length)
+        }
+    }
+    let slot = c.next_slot
+    c.next_slot += 1
+    if c.next_slot > c.max_slot { c.max_slot = c.next_slot }
+    c.locals.push(Local { name: name.clone(), ty: ty, mutable: mutable, slot: slot, depth: depth, line: line, col: col })
+    slot
+}
+
+fn check_condition(mut c: Compiler, eid: u64, keyword: str) {
+    let t = check_expr(mut c, eid)
+    if t == TY_UNKNOWN { return }
+    if t == TY_LIT {
+        adopt_lit(mut c, eid, TY_I64)
+        let line = c.exprs[eid].line
+        let col = c.exprs[eid].col
+        let length = c.exprs[eid].length
+        cerr_at(mut c, "NUZ3006", "`$keyword` condition must be `bool`, found `i64`", "compare the integer explicitly, for example `n != 0`", line, col, length)
+    } else if t != TY_BOOL {
+        let line = c.exprs[eid].line
+        let col = c.exprs[eid].col
+        let length = c.exprs[eid].length
+        cerr_at(mut c, "NUZ3006", "`$keyword` condition must be `bool`, found `${ty_name(t)}`", "use a comparison such as `a < b`, or combine conditions with `&&` and `||`", line, col, length)
+    }
+}
+
+fn check_print_builtin(mut c: Compiler, eid: u64, name: str) -> u64 {
+    let astart = c.exprs[eid].start
+    let acount = c.exprs[eid].count
+    let line = c.exprs[eid].line
+    let col = c.exprs[eid].col
+    let length = c.exprs[eid].length
+    if name == "print" && acount != 1 {
+        cerr_at(mut c, "NUZ3004", "`print` expects exactly 1 argument, found $acount", "write `print(value)`; use `println()` to print only a newline", line, col, length)
+        for i in 0..acount {
+            let arg = c.eargs[astart + i]
+            let t = check_expr(mut c, arg)
+            if t == TY_LIT { adopt_lit(mut c, arg, TY_I64) }
+        }
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    if name == "println" && acount > 1 {
+        cerr_at(mut c, "NUZ3004", "`println` expects 0 or 1 argument, found $acount", "write `println(value)` or `println()`", line, col, length)
+        for i in 0..acount {
+            let arg = c.eargs[astart + i]
+            let t = check_expr(mut c, arg)
+            if t == TY_LIT { adopt_lit(mut c, arg, TY_I64) }
+        }
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    if acount == 0 {
+        c.exprs[eid].ty = TY_VOID
+        return TY_VOID
+    }
+    let arg = c.eargs[astart]
+    let t = check_expr(mut c, arg)
+    if t == TY_UNKNOWN {
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    if t == TY_LIT {
+        adopt_lit(mut c, arg, TY_I64)
+        c.exprs[eid].ty = TY_VOID
+        return TY_VOID
+    }
+    if t == TY_I64 || t == TY_U64 || t == TY_BOOL || t == TY_STR {
+        c.exprs[eid].ty = TY_VOID
+        return TY_VOID
+    }
+    let aline = c.exprs[arg].line
+    let acol = c.exprs[arg].col
+    let alen = c.exprs[arg].length
+    cerr_at(mut c, "NUZ3017", "`$name` cannot print a value of type `${ty_name(t)}`", "`$name` accepts `i64`, `u64`, `bool`, or `str`", aline, acol, alen)
+    c.exprs[eid].ty = TY_UNKNOWN
+    TY_UNKNOWN
+}
+
+fn check_len_builtin(mut c: Compiler, eid: u64) -> u64 {
+    let astart = c.exprs[eid].start
+    let acount = c.exprs[eid].count
+    let line = c.exprs[eid].line
+    let col = c.exprs[eid].col
+    let length = c.exprs[eid].length
+    if acount != 1 {
+        cerr_at(mut c, "NUZ3004", "`len` expects exactly 1 argument, found $acount", "write `len(text)` where `text` is a `str`", line, col, length)
+        for i in 0..acount {
+            let arg = c.eargs[astart + i]
+            let t = check_expr(mut c, arg)
+            if t == TY_LIT { adopt_lit(mut c, arg, TY_I64) }
+        }
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    let arg = c.eargs[astart]
+    let t = check_expr(mut c, arg)
+    if t == TY_UNKNOWN {
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    if t == TY_LIT {
+        adopt_lit(mut c, arg, TY_I64)
+        let aline = c.exprs[arg].line
+        let acol = c.exprs[arg].col
+        let alen = c.exprs[arg].length
+        cerr_at(mut c, "NUZ3017", "`len` expects a `str`, found `i64`", "`len(text)` returns the number of bytes in a string", aline, acol, alen)
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    if t != TY_STR {
+        let aline = c.exprs[arg].line
+        let acol = c.exprs[arg].col
+        let alen = c.exprs[arg].length
+        cerr_at(mut c, "NUZ3017", "`len` expects a `str`, found `${ty_name(t)}`", "`len(text)` returns the number of bytes in a string", aline, acol, alen)
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    c.exprs[eid].ty = TY_I64
+    TY_I64
+}
+
+fn check_user_call(mut c: Compiler, eid: u64, name: str) -> u64 {
+    let astart = c.exprs[eid].start
+    let acount = c.exprs[eid].count
+    let line = c.exprs[eid].line
+    let col = c.exprs[eid].col
+    let length = c.exprs[eid].length
+    let found = c.fn_map.lookup(name.clone())
+    if found is .Some(fidx) {
+        let pstart = c.functions[fidx].param_start
+        let pcount = c.functions[fidx].param_count
+        let rty = c.functions[fidx].ret_ty
+        if acount != pcount {
+            cerr_at(mut c, "NUZ3004", "function `$name` expects $pcount argument(s), found $acount", "pass exactly $pcount argument(s), in the order declared by `fn $name(...)`", line, col, length)
+            for i in 0..acount {
+                let arg = c.eargs[astart + i]
+                let at = check_expr(mut c, arg)
+                if at == TY_LIT { adopt_lit(mut c, arg, TY_I64) }
+            }
+            c.exprs[eid].ty = TY_UNKNOWN
+            return TY_UNKNOWN
+        }
+        for i in 0..acount {
+            let arg = c.eargs[astart + i]
+            let expected = c.params[pstart + i].ty
+            let at = check_expr(mut c, arg)
+            if at == TY_UNKNOWN || expected == TY_UNKNOWN { continue }
+            if at == TY_LIT {
+                if expected == TY_I64 || expected == TY_U64 {
+                    adopt_lit(mut c, arg, expected)
+                } else {
+                    let aline = c.exprs[arg].line
+                    let acol = c.exprs[arg].col
+                    let alen = c.exprs[arg].length
+                    cerr_at(mut c, "NUZ3005", "argument ${i + 1} of `$name` has type `i64`, expected `${ty_name(expected)}`", "pass a `${ty_name(expected)}` value for this parameter", aline, acol, alen)
+                }
+            } else if at != expected {
+                let aline = c.exprs[arg].line
+                let acol = c.exprs[arg].col
+                let alen = c.exprs[arg].length
+                cerr_at(mut c, "NUZ3005", "argument ${i + 1} of `$name` has type `${ty_name(at)}`, expected `${ty_name(expected)}`", "pass a `${ty_name(expected)}` value for this parameter", aline, acol, alen)
+            }
+        }
+        c.exprs[eid].ty = rty
+        rty
+    } else {
+        for i in 0..acount {
+            let arg = c.eargs[astart + i]
+            let at = check_expr(mut c, arg)
+            if at == TY_LIT { adopt_lit(mut c, arg, TY_I64) }
+        }
+        let candidate = closest_function(c, name)
+        let hint = if candidate.len() > 0 { did_you_mean(candidate) } else { "declare the function with `fn $name(...)`, or check the spelling" }
+        cerr_at(mut c, "NUZ3003", "undefined function `$name`", hint, line, col, length)
+        c.exprs[eid].ty = TY_UNKNOWN
+        TY_UNKNOWN
+    }
+}
+
+fn check_binary(mut c: Compiler, eid: u64, op: u64) -> u64 {
+    let l = c.exprs[eid].a
+    let r = c.exprs[eid].b
+    let line = c.exprs[eid].line
+    let col = c.exprs[eid].col
+    let length = c.exprs[eid].length
+    let lt = check_expr(mut c, l)
+    let rt = check_expr(mut c, r)
+    let opname = op_text(op)
+    if lt == TY_UNKNOWN || rt == TY_UNKNOWN {
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    if op == TK_LAND || op == TK_LOR {
+        let valid = (lt == TY_BOOL) && (rt == TY_BOOL)
+        if lt == TY_LIT { adopt_lit(mut c, l, TY_I64); lt = TY_I64 }
+        if rt == TY_LIT { adopt_lit(mut c, r, TY_I64); rt = TY_I64 }
+        if !valid {
+            cerr_at(mut c, "NUZ3007", "operator `$opname` expects `bool` operands, found `${ty_name(lt)}` and `${ty_name(rt)}`", "logical operators work only on `bool` values; compare integers explicitly, for example `a != 0 && b != 0`", line, col, length)
+            c.exprs[eid].ty = TY_UNKNOWN
+            return TY_UNKNOWN
+        }
+        c.exprs[eid].ty = TY_BOOL
+        return TY_BOOL
+    }
+    let arithmetic = op == TK_PLUS || op == TK_MINUS || op == TK_STAR || op == TK_SLASH || op == TK_PERCENT || op == TK_AMP || op == TK_PIPE || op == TK_CARET || op == TK_SHL || op == TK_SHR
+    if arithmetic {
+        if !is_int_ty(lt) || !is_int_ty(rt) {
+            if lt == TY_LIT { adopt_lit(mut c, l, TY_I64); lt = TY_I64 }
+            if rt == TY_LIT { adopt_lit(mut c, r, TY_I64); rt = TY_I64 }
+            let ahint = if lt == TY_STR || rt == TY_STR {
+                "strings cannot be joined with an operator; print or compare the pieces separately"
+            } else {
+                "arithmetic and bitwise operators need `i64` or `u64` operands"
+            }
+            cerr_at(mut c, "NUZ3007", "operator `$opname` cannot be applied to `${ty_name(lt)}` and `${ty_name(rt)}`", ahint, line, col, length)
+            c.exprs[eid].ty = TY_UNKNOWN
+            return TY_UNKNOWN
+        }
+        if lt == TY_LIT && rt == TY_LIT {
+            c.exprs[eid].ty = TY_LIT
+            return TY_LIT
+        }
+        if lt == TY_LIT {
+            adopt_lit(mut c, l, rt)
+            c.exprs[eid].ty = rt
+            return rt
+        }
+        if rt == TY_LIT {
+            adopt_lit(mut c, r, lt)
+            c.exprs[eid].ty = lt
+            return lt
+        }
+        if lt != rt {
+            cerr_at(mut c, "NUZ3005", "operator `$opname` needs both operands to have the same type, found `${ty_name(lt)}` and `${ty_name(rt)}`", "use values of the same integer type; there is no implicit conversion between `i64` and `u64`", line, col, length)
+            c.exprs[eid].ty = TY_UNKNOWN
+            return TY_UNKNOWN
+        }
+        c.exprs[eid].ty = lt
+        return lt
+    }
+    let is_eq = op == TK_EQ || op == TK_NE
+    if is_eq && lt == TY_STR && rt == TY_STR {
+        c.exprs[eid].ty = TY_BOOL
+        return TY_BOOL
+    }
+    if is_eq && lt == TY_BOOL && rt == TY_BOOL {
+        c.exprs[eid].ty = TY_BOOL
+        return TY_BOOL
+    }
+    if is_int_ty(lt) && is_int_ty(rt) {
+        if lt == TY_LIT && rt == TY_LIT {
+            adopt_lit(mut c, l, TY_I64)
+            adopt_lit(mut c, r, TY_I64)
+            c.exprs[eid].ty = TY_BOOL
+            return TY_BOOL
+        }
+        if lt == TY_LIT {
+            adopt_lit(mut c, l, rt)
+            c.exprs[eid].ty = TY_BOOL
+            return TY_BOOL
+        }
+        if rt == TY_LIT {
+            adopt_lit(mut c, r, lt)
+            c.exprs[eid].ty = TY_BOOL
+            return TY_BOOL
+        }
+        if lt == rt {
+            c.exprs[eid].ty = TY_BOOL
+            return TY_BOOL
+        }
+        cerr_at(mut c, "NUZ3005", "operator `$opname` needs both operands to have the same type, found `${ty_name(lt)}` and `${ty_name(rt)}`", "use values of the same integer type; there is no implicit conversion between `i64` and `u64`", line, col, length)
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    if lt == TY_LIT { adopt_lit(mut c, l, TY_I64); lt = TY_I64 }
+    if rt == TY_LIT { adopt_lit(mut c, r, TY_I64); rt = TY_I64 }
+    let hint = if !is_eq { "ordering comparisons work only on integers; strings support only `==` and `!=`" } else { "`==` and `!=` compare values of the same type: integers, `bool`, or `str`" }
+    cerr_at(mut c, "NUZ3007", "operator `$opname` cannot compare `${ty_name(lt)}` and `${ty_name(rt)}`", hint, line, col, length)
+    c.exprs[eid].ty = TY_UNKNOWN
+    TY_UNKNOWN
+}
+
+fn check_unary(mut c: Compiler, eid: u64, op: u64) -> u64 {
+    let operand = c.exprs[eid].a
+    let line = c.exprs[eid].line
+    let col = c.exprs[eid].col
+    let length = c.exprs[eid].length
+    let t = check_expr(mut c, operand)
+    if t == TY_UNKNOWN {
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    if op == TK_MINUS || op == TK_TILDE {
+        let opname: str = if op == TK_MINUS { "-" } else { "~" }
+        if is_int_ty(t) {
+            c.exprs[eid].ty = t
+            return t
+        }
+        cerr_at(mut c, "NUZ3007", "unary `$opname` expects an integer, found `${ty_name(t)}`", "unary `$opname` works on `i64` or `u64` values", line, col, length)
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    if t == TY_LIT {
+        adopt_lit(mut c, operand, TY_I64)
+        t = TY_I64
+    }
+    if t != TY_BOOL {
+        cerr_at(mut c, "NUZ3007", "unary `!` expects `bool`, found `${ty_name(t)}`", "use `!` only on conditions; use `~` to flip the bits of an integer", line, col, length)
+        c.exprs[eid].ty = TY_UNKNOWN
+        return TY_UNKNOWN
+    }
+    c.exprs[eid].ty = TY_BOOL
+    TY_BOOL
+}
+
+fn check_expr(mut c: Compiler, eid: u64) -> u64 {
+    if eid == NONE_ID { return TY_UNKNOWN }
+    let kind = c.exprs[eid].kind
+    if kind == EX_INT {
+        c.exprs[eid].ty = TY_LIT
+        TY_LIT
+    } else if kind == EX_BOOL {
+        c.exprs[eid].ty = TY_BOOL
+        TY_BOOL
+    } else if kind == EX_STR {
+        c.exprs[eid].ty = TY_STR
+        TY_STR
+    } else if kind == EX_VAR {
+        let name = c.exprs[eid].text.clone()
+        let found = lookup_local(c, name)
+        if found is .Some(idx) {
+            let t = c.locals[idx].ty
+            let slot = c.locals[idx].slot
+            c.exprs[eid].ty = t
+            c.exprs[eid].a = slot
+            t
+        } else {
+            let line = c.exprs[eid].line
+            let col = c.exprs[eid].col
+            let length = c.exprs[eid].length
+            let hint = if c.fn_map.contains(name.clone()) {
+                "`$name` is a function, not a value; call it as `$name(...)`"
+            } else {
+                let candidate = closest_local(c, name)
+                if candidate.len() > 0 { did_you_mean(candidate) } else { "declare it first with `let $name = ...`" }
+            }
+            cerr_at(mut c, "NUZ3002", "undefined variable `$name`", hint, line, col, length)
+            c.exprs[eid].ty = TY_UNKNOWN
+            TY_UNKNOWN
+        }
+    } else if kind == EX_UNARY {
+        let op = c.exprs[eid].c
+        check_unary(mut c, eid, op)
+    } else if kind == EX_BINARY {
+        let op = c.exprs[eid].c
+        check_binary(mut c, eid, op)
+    } else if kind == EX_CALL {
+        let name = c.exprs[eid].text.clone()
+        if is_builtin(name) {
+            if name == "len" { check_len_builtin(mut c, eid) } else { check_print_builtin(mut c, eid, name) }
+        } else {
+            check_user_call(mut c, eid, name)
+        }
+    } else {
+        c.exprs[eid].ty = TY_UNKNOWN
+        TY_UNKNOWN
+    }
+}
+
+fn check_let_stmt(mut c: Compiler, sid: u64) {
+    let is_var = c.stmts[sid].kind == ST_VAR
+    let name = c.stmts[sid].name.clone()
+    let type_name = c.stmts[sid].type_name.clone()
+    let declared = c.stmts[sid].ty
+    let init = c.stmts[sid].expr
+    let line = c.stmts[sid].line
+    let col = c.stmts[sid].col
+    let length = c.stmts[sid].length
+    let has_annotation = type_name.len() > 0
+    if has_annotation && declared == TY_UNKNOWN {
+        cerr_at(mut c, "NUZ3015", "unknown type `$type_name`", "use one of `i64`, `u64`, `bool`, or `str`", line, col, length)
+    }
+    let t = check_expr(mut c, init)
+    let var_ty = declared
+    if has_annotation {
+        if declared == TY_UNKNOWN {
+            if t == TY_LIT { adopt_lit(mut c, init, TY_I64) }
+            var_ty = TY_UNKNOWN
+        } else if t == TY_UNKNOWN {
+            var_ty = declared
+        } else if t == TY_LIT {
+            if declared == TY_I64 || declared == TY_U64 {
+                adopt_lit(mut c, init, declared)
+            } else {
+                let aline = c.exprs[init].line
+                let acol = c.exprs[init].col
+                let alen = c.exprs[init].length
+                cerr_at(mut c, "NUZ3005", "cannot initialize `$name` with an integer literal; expected `${ty_name(declared)}`", "write a literal of the declared type, for example `true`, `false`, or a string", aline, acol, alen)
+            }
+            var_ty = declared
+        } else if t != declared {
+            let aline = c.exprs[init].line
+            let acol = c.exprs[init].col
+            let alen = c.exprs[init].length
+            cerr_at(mut c, "NUZ3005", "cannot initialize `$name` with a value of type `${ty_name(t)}`; expected `${ty_name(declared)}`", "change the initializer or the type annotation so both types match", aline, acol, alen)
+            var_ty = declared
+        }
+    } else {
+        if t == TY_LIT {
+            adopt_lit(mut c, init, TY_I64)
+            var_ty = TY_I64
+        } else if t == TY_VOID {
+            let aline = c.exprs[init].line
+            let acol = c.exprs[init].col
+            let alen = c.exprs[init].length
+            cerr_at(mut c, "NUZ3005", "cannot store a value of type `void` in variable `$name`", "the initializer must produce a value; `print` and `println` return nothing", aline, acol, alen)
+            var_ty = TY_UNKNOWN
+        } else {
+            var_ty = t
+        }
+    }
+    let slot = declare_local(mut c, name, var_ty, is_var, c.depth, line, col, length)
+    c.stmts[sid].ty = var_ty
+    c.stmts[sid].slot = slot
+}
+
+fn check_assign_stmt(mut c: Compiler, sid: u64) {
+    let name = c.stmts[sid].name.clone()
+    let rhs = c.stmts[sid].expr
+    let op = c.stmts[sid].assign_op
+    let line = c.stmts[sid].line
+    let col = c.stmts[sid].col
+    let length = c.stmts[sid].length
+    let found = lookup_local(c, name)
+    if found is .None {
+        let rt = check_expr(mut c, rhs)
+        if rt == TY_LIT { adopt_lit(mut c, rhs, TY_I64) }
+        let candidate = closest_local(c, name)
+        let hint = if candidate.len() > 0 { did_you_mean(candidate) } else { "declare the variable first with `var $name = ...`" }
+        cerr_at(mut c, "NUZ3002", "undefined variable `$name`", hint, line, col, length)
+        return
+    }
+    let idx = found ?? 0
+    let slot = c.locals[idx].slot
+    let lty = c.locals[idx].ty
+    let mutable = c.locals[idx].mutable
+    let decl_line = c.locals[idx].line
+    if !mutable {
+        cerr_at(mut c, "NUZ3008", "cannot assign to immutable variable `$name`", "declare it with `var $name = ...` instead of `let` to allow changes (declared at line $decl_line)", line, col, length)
+    }
+    let rt = check_expr(mut c, rhs)
+    c.stmts[sid].slot = slot
+    c.stmts[sid].ty = lty
+    if lty == TY_UNKNOWN || rt == TY_UNKNOWN {
+        if rt == TY_LIT { adopt_lit(mut c, rhs, TY_I64) }
+        return
+    }
+    if op != 0 {
+        if lty != TY_I64 && lty != TY_U64 {
+            let symbol = op_text(op)
+            cerr_at(mut c, "NUZ3009", "compound assignment `${symbol}=` is not defined for type `${ty_name(lty)}`", "compound assignments work only on `i64` and `u64` values", line, col, length)
+            if rt == TY_LIT { adopt_lit(mut c, rhs, TY_I64) }
+            return
+        }
+    }
+    if rt == TY_LIT {
+        if lty == TY_I64 || lty == TY_U64 {
+            adopt_lit(mut c, rhs, lty)
+        } else {
+            let aline = c.exprs[rhs].line
+            let acol = c.exprs[rhs].col
+            let alen = c.exprs[rhs].length
+            cerr_at(mut c, "NUZ3005", "cannot assign an integer literal to `$name` of type `${ty_name(lty)}`", "write a value of type `${ty_name(lty)}`", aline, acol, alen)
+        }
+    } else if rt != lty {
+        let aline = c.exprs[rhs].line
+        let acol = c.exprs[rhs].col
+        let alen = c.exprs[rhs].length
+        cerr_at(mut c, "NUZ3005", "cannot assign a value of type `${ty_name(rt)}` to `$name` of type `${ty_name(lty)}`", "assign a value of type `${ty_name(lty)}`, or declare `$name` with the matching type", aline, acol, alen)
+    }
+}
+
+fn check_return_stmt(mut c: Compiler, sid: u64) {
+    let value = c.stmts[sid].expr
+    let line = c.stmts[sid].line
+    let col = c.stmts[sid].col
+    let length = c.stmts[sid].length
+    let expected = c.cur_ret_ty
+    if value == NONE_ID {
+        if expected != TY_VOID && expected != TY_UNKNOWN {
+            cerr_at(mut c, "NUZ3012", "this function must return a value of type `${ty_name(expected)}`", "write `return <value>`, and make sure every path returns a value", line, col, length)
+        }
+        return
+    }
+    let t = check_expr(mut c, value)
+    if expected == TY_VOID {
+        let vline = c.exprs[value].line
+        let vcol = c.exprs[value].col
+        let vlen = c.exprs[value].length
+        cerr_at(mut c, "NUZ3012", "this function returns `void`, so `return` cannot have a value", "write `return` without a value, or add `-> ${ty_name(t)}` to the function signature", vline, vcol, vlen)
+        if t == TY_LIT { adopt_lit(mut c, value, TY_I64) }
+        return
+    }
+    if expected == TY_UNKNOWN || t == TY_UNKNOWN {
+        if t == TY_LIT { adopt_lit(mut c, value, TY_I64) }
+        return
+    }
+    if t == TY_LIT {
+        if expected == TY_I64 || expected == TY_U64 {
+            adopt_lit(mut c, value, expected)
+        } else {
+            let vline = c.exprs[value].line
+            let vcol = c.exprs[value].col
+            let vlen = c.exprs[value].length
+            cerr_at(mut c, "NUZ3012", "cannot return an integer literal from a function with return type `${ty_name(expected)}`", "return a value of type `${ty_name(expected)}`", vline, vcol, vlen)
+        }
+    } else if t != expected {
+        let vline = c.exprs[value].line
+        let vcol = c.exprs[value].col
+        let vlen = c.exprs[value].length
+        cerr_at(mut c, "NUZ3012", "cannot return a value of type `${ty_name(t)}` from a function with return type `${ty_name(expected)}`", "return a value of type `${ty_name(expected)}`", vline, vcol, vlen)
+    }
+}
+
+fn check_for_stmt(mut c: Compiler, sid: u64) {
+    let name = c.stmts[sid].name.clone()
+    let start_e = c.stmts[sid].expr
+    let end_e = c.stmts[sid].expr2
+    let bstart = c.stmts[sid].body_start
+    let bcount = c.stmts[sid].body_count
+    let line = c.stmts[sid].line
+    let col = c.stmts[sid].col
+    let length = c.stmts[sid].length
+    let t1 = check_expr(mut c, start_e)
+    let t2 = check_expr(mut c, end_e)
+    let var_ty = TY_UNKNOWN
+    if t1 == TY_UNKNOWN || t2 == TY_UNKNOWN {
+        if t1 == TY_LIT { adopt_lit(mut c, start_e, TY_I64) }
+        if t2 == TY_LIT { adopt_lit(mut c, end_e, TY_I64) }
+    } else if t1 == TY_LIT && t2 == TY_LIT {
+        adopt_lit(mut c, start_e, TY_I64)
+        adopt_lit(mut c, end_e, TY_I64)
+        var_ty = TY_I64
+    } else if t1 == TY_LIT && (t2 == TY_I64 || t2 == TY_U64) {
+        adopt_lit(mut c, start_e, t2)
+        var_ty = t2
+    } else if t2 == TY_LIT && (t1 == TY_I64 || t1 == TY_U64) {
+        adopt_lit(mut c, end_e, t1)
+        var_ty = t1
+    } else if t1 == t2 && (t1 == TY_I64 || t1 == TY_U64) {
+        var_ty = t1
+    } else {
+        if t1 == TY_LIT { adopt_lit(mut c, start_e, TY_I64); t1 = TY_I64 }
+        if t2 == TY_LIT { adopt_lit(mut c, end_e, TY_I64); t2 = TY_I64 }
+        cerr_at(mut c, "NUZ3013", "`for` range bounds must be integers of the same type, found `${ty_name(t1)}` and `${ty_name(t2)}`", "write `for i in 0..n` where `n` is an `i64` or `u64` value, and both bounds use the same integer type", line, col, length)
+    }
+    let saved = c.locals.len()
+    c.depth += 1
+    let vslot = declare_local(mut c, name, var_ty, false, c.depth, line, col, length)
+    let eslot = c.next_slot
+    c.next_slot += 1
+    if c.next_slot > c.max_slot { c.max_slot = c.next_slot }
+    c.stmts[sid].ty = var_ty
+    c.stmts[sid].slot = vslot
+    c.stmts[sid].slot2 = eslot
+    c.loop_depth += 1
+    check_block(mut c, bstart, bcount)
+    c.loop_depth -= 1
+    c.depth -= 1
+    c.locals.truncate(saved)
+}
+
+fn check_block(mut c: Compiler, start: u64, count: u64) {
+    for i in 0..count {
+        let sid = c.body_ids[start + i]
+        check_stmt(mut c, sid)
+    }
+}
+
+fn check_subblock(mut c: Compiler, start: u64, count: u64) {
+    let saved = c.locals.len()
+    c.depth += 1
+    check_block(mut c, start, count)
+    c.depth -= 1
+    c.locals.truncate(saved)
+}
+
+fn check_stmt(mut c: Compiler, sid: u64) {
+    let kind = c.stmts[sid].kind
+    if kind == ST_LET || kind == ST_VAR {
+        check_let_stmt(mut c, sid)
+    } else if kind == ST_ASSIGN {
+        check_assign_stmt(mut c, sid)
+    } else if kind == ST_IF {
+        let bstart = c.stmts[sid].branch_start
+        let bcount = c.stmts[sid].branch_count
+        let estart = c.stmts[sid].else_start
+        let ecount = c.stmts[sid].else_count
+        for bi in 0..bcount {
+            let bidx = bstart + bi
+            let cond = c.branches[bidx].cond
+            let bs = c.branches[bidx].body_start
+            let bc = c.branches[bidx].body_count
+            check_condition(mut c, cond, "if")
+            check_subblock(mut c, bs, bc)
+        }
+        if ecount > 0 {
+            check_subblock(mut c, estart, ecount)
+        }
+    } else if kind == ST_WHILE {
+        let cond = c.stmts[sid].expr
+        let bstart = c.stmts[sid].body_start
+        let bcount = c.stmts[sid].body_count
+        check_condition(mut c, cond, "while")
+        c.loop_depth += 1
+        check_subblock(mut c, bstart, bcount)
+        c.loop_depth -= 1
+    } else if kind == ST_FOR {
+        check_for_stmt(mut c, sid)
+    } else if kind == ST_BREAK {
+        if c.loop_depth == 0 {
+            cerr_stmt(mut c, sid, "NUZ3010", "`break` is only allowed inside a loop", "put this `break` inside a `while` or `for` block, or remove it")
+        }
+    } else if kind == ST_CONTINUE {
+        if c.loop_depth == 0 {
+            cerr_stmt(mut c, sid, "NUZ3020", "`continue` is only allowed inside a loop", "put this `continue` inside a `while` or `for` block, or remove it")
+        }
+    } else if kind == ST_RETURN {
+        check_return_stmt(mut c, sid)
+    } else if kind == ST_BLOCK {
+        let bstart = c.stmts[sid].body_start
+        let bcount = c.stmts[sid].body_count
+        check_subblock(mut c, bstart, bcount)
+    } else if kind == ST_EXPR {
+        let e = c.stmts[sid].expr
+        let t = check_expr(mut c, e)
+        if t == TY_LIT { adopt_lit(mut c, e, TY_I64) }
+        c.stmts[sid].ty = t
+    }
+}
+
+fn block_definitely_returns(c: Compiler, start: u64, count: u64) -> bool {
+    for i in 0..count {
+        let sid = c.body_ids[start + i]
+        let k = c.stmts[sid].kind
+        if k == ST_RETURN {
+            return true
+        }
+        if k == ST_BLOCK {
+            if block_definitely_returns(c, c.stmts[sid].body_start, c.stmts[sid].body_count) {
+                return true
+            }
+        }
+        if k == ST_IF {
+            let bstart = c.stmts[sid].branch_start
+            let bcount = c.stmts[sid].branch_count
+            let ecount = c.stmts[sid].else_count
+            if bcount > 0 && ecount > 0 {
+                let all = true
+                for bi in 0..bcount {
+                    let bidx = bstart + bi
+                    if !block_definitely_returns(c, c.branches[bidx].body_start, c.branches[bidx].body_count) {
+                        all = false
+                    }
+                }
+                if all && block_definitely_returns(c, c.stmts[sid].else_start, ecount) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn check_fn_signature(mut c: Compiler, fidx: u64) {
+    let pstart = c.functions[fidx].param_start
+    let pcount = c.functions[fidx].param_count
+    for i in 0..pcount {
+        let pi = pstart + i
+        if c.params[pi].ty == TY_UNKNOWN && c.params[pi].type_name.len() > 0 {
+            let tn = c.params[pi].type_name.clone()
+            let pline = c.params[pi].line
+            let pcol = c.params[pi].col
+            let plen = c.params[pi].length
+            cerr_at(mut c, "NUZ3015", "unknown type `$tn`", "use one of `i64`, `u64`, `bool`, or `str`", pline, pcol, plen)
+        }
+    }
+    if c.functions[fidx].ret_ty == TY_UNKNOWN && c.functions[fidx].ret_type_name.len() > 0 {
+        let tn = c.functions[fidx].ret_type_name.clone()
+        let fline = c.functions[fidx].line
+        let fcol = c.functions[fidx].col
+        let flen = c.functions[fidx].length
+        cerr_at(mut c, "NUZ3015", "unknown return type `$tn`", "use one of `i64`, `u64`, `bool`, or `str`", fline, fcol, flen)
+    }
+}
+
+fn check_main_signature(mut c: Compiler) {
+    let found = false
+    let main_count = c.functions.len()
+    for i in 0..main_count {
+        if c.functions[i].name == "main" && !found {
+            found = true
+            let fline = c.functions[i].line
+            let fcol = c.functions[i].col
+            let flen = c.functions[i].length
+            let pcount = c.functions[i].param_count
+            let rty = c.functions[i].ret_ty
+            if pcount != 0 {
+                cerr_at(mut c, "NUZ3022", "`main` cannot take parameters, found $pcount", "declare the entry point as `fn main() -> i64 { ... }` or `fn main() { ... }`", fline, fcol, flen)
+            }
+            if rty != TY_VOID && rty != TY_I64 && rty != TY_U64 && rty != TY_UNKNOWN {
+                cerr_at(mut c, "NUZ3023", "`main` must return `i64`, `u64`, or nothing, found `${ty_name(rty)}`", "return an exit code from `main`: `fn main() -> i64 { return 0 }`", fline, fcol, flen)
+            }
+        }
+    }
+    if !found {
+        cerr_at(mut c, "NUZ3021", "missing entry point `fn main`", "add `fn main() -> i64 { return 0 }` to the file", 1, 1, 1)
+    }
+}
+
+/// Runs all semantic checks. The caller must run parse_program first.
+pub fn check_program(mut c: Compiler) {
+    let fn_count = c.functions.len()
+    for i in 0..fn_count {
+        let fname = c.functions[i].name.clone()
+        if is_builtin(fname) {
+            let fline = c.functions[i].line
+            let fcol = c.functions[i].col
+            let flen = c.functions[i].length
+            cerr_at(mut c, "NUZ3001", "`$fname` is a built-in function and cannot be redefined", "rename this function; built-ins are `print`, `println`, and `len`", fline, fcol, flen)
+        } else {
+            let existing = c.fn_map.lookup(fname.clone())
+            if existing is .Some(prev) {
+                let pline = c.functions[prev].line
+                let fline = c.functions[i].line
+                let fcol = c.functions[i].col
+                let flen = c.functions[i].length
+                cerr_at(mut c, "NUZ3001", "function `$fname` is already defined", "rename one of the functions; the first definition starts at line $pline", fline, fcol, flen)
+            } else {
+                c.fn_map.insert(fname, i)
+            }
+        }
+        check_fn_signature(mut c, i)
+    }
+    check_main_signature(mut c)
+    for fidx in 0..c.functions.len() {
+        let pstart = c.functions[fidx].param_start
+        let pcount = c.functions[fidx].param_count
+        let bstart = c.functions[fidx].body_start
+        let bcount = c.functions[fidx].body_count
+        let ret_ty = c.functions[fidx].ret_ty
+        let fname = c.functions[fidx].name.clone()
+        let fline = c.functions[fidx].line
+        let fcol = c.functions[fidx].col
+        let flen = c.functions[fidx].length
+        c.locals.clear()
+        c.depth = 0
+        c.next_slot = 0
+        c.max_slot = 0
+        c.loop_depth = 0
+        c.cur_ret_ty = ret_ty
+        for i in 0..pcount {
+            let pi = pstart + i
+            let pname = c.params[pi].name.clone()
+            let pty = c.params[pi].ty
+            let pline = c.params[pi].line
+            let pcol = c.params[pi].col
+            let plen = c.params[pi].length
+            let slot = declare_local(mut c, pname, pty, true, 0, pline, pcol, plen)
+            c.params[pi].slot = slot
+        }
+        c.depth = 1
+        check_block(mut c, bstart, bcount)
+        if ret_ty != TY_VOID && ret_ty != TY_UNKNOWN && !block_definitely_returns(c, bstart, bcount) {
+            cerr_at(mut c, "NUZ3011", "function `$fname` must return a value of type `${ty_name(ret_ty)}` on every path", "add a final `return <value>`, or cover every branch with `if ... { return ... } else { return ... }`", fline, fcol, flen)
+        }
+        c.functions[fidx].locals = c.max_slot
+    }
+    c.locals.clear()
+}
+
+test "checker accepts a well-typed program" {
+    let c = new_compiler("fn add(a: i64, b: i64) -> i64 { return a + b } fn main() -> i64 { let x = add(2, 3) println(x) return 0 }")
+    parse_program(mut c)
+    check_program(mut c)
+    assert c.diags.len() == 0
+    assert c.functions[0].locals == 2
+    assert c.functions[1].locals == 1
+}
+
+test "checker finds several independent semantic errors" {
+    let c = new_compiler("fn main() -> i64 { let x = 1 x = 2 let y: bool = 3 print(missing) break return true }")
+    parse_program(mut c)
+    check_program(mut c)
+    assert c.diags.len() == 5
+    assert c.diags[0].code == "NUZ3008"
+    assert c.diags[1].code == "NUZ3005"
+    assert c.diags[2].code == "NUZ3002"
+    assert c.diags[3].code == "NUZ3010"
+    assert c.diags[4].code == "NUZ3012"
+}
+
+test "checker suggests a close name" {
+    let c = new_compiler("fn main() -> i64 { let counter = 1 return countr }")
+    parse_program(mut c)
+    check_program(mut c)
+    assert c.diags.len() == 1
+    assert c.diags[0].code == "NUZ3002"
+    assert c.diags[0].hint == "did you mean `counter`?"
+}
+
+test "checker proves missing return and literal adoption" {
+    let a = new_compiler("fn f(x: i64) -> i64 { if x > 0 { return x } } fn main() -> i64 { return 0 }")
+    parse_program(mut a)
+    check_program(mut a)
+    assert a.diags.len() == 1
+    assert a.diags[0].code == "NUZ3011"
+    let b = new_compiler("fn main() -> i64 { let u: u64 = 1 let v = u + 2 if v > 3 { println(v) } return 0 }")
+    parse_program(mut b)
+    check_program(mut b)
+    assert b.diags.len() == 0
+}
+
+test "checker allows parameter mutation and block shadowing" {
+    let c = new_compiler("fn f(x: i64) -> i64 { x = x + 1 { let x = 10 println(x) } return x } fn main() -> i64 { return f(1) }")
+    parse_program(mut c)
+    check_program(mut c)
+    assert c.diags.len() == 0
+}
+
+test "checker requires a main function" {
+    let c = new_compiler("fn helper() -> i64 { return 1 }")
+    parse_program(mut c)
+    check_program(mut c)
+    assert c.diags.len() == 1
+    assert c.diags[0].code == "NUZ3021"
+}
