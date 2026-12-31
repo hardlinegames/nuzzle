@@ -1,0 +1,1044 @@
+/// Nuzzle compiler: direct x86-64 code generation and ELF64 writer.
+/// Emits standalone static Linux executables with raw syscalls and no libc.
+namespace nuzzle
+
+const FIX_CALL_FN: u64 = 1
+const FIX_CALL_RT: u64 = 2
+const FIX_ABS_STR: u64 = 3
+
+const RT_WRITE_ALL: u64 = 0
+const RT_PRINT_STR: u64 = 1
+const RT_PRINT_U64: u64 = 2
+const RT_PRINT_I64: u64 = 3
+const RT_PRINT_BOOL: u64 = 4
+const RT_PRINT_NL: u64 = 5
+const RT_STR_EQ: u64 = 6
+const RT_FATAL: u64 = 7
+const RT_DIV_ZERO: u64 = 8
+const RT_DIV_OVERFLOW: u64 = 9
+
+const CC_B: u64 = 0x2
+const CC_AE: u64 = 0x3
+const CC_E: u64 = 0x4
+const CC_NE: u64 = 0x5
+const CC_BE: u64 = 0x6
+const CC_A: u64 = 0x7
+const CC_L: u64 = 0xC
+const CC_GE: u64 = 0xD
+const CC_LE: u64 = 0xE
+const CC_G: u64 = 0xF
+const CC_NS: u64 = 0x9
+
+const ELF_BASE: u64 = 4194304
+const ELF_CODE_OFF: u64 = 256
+const INT64_MIN_BITS: u64 = 9223372036854775808
+
+@derive(Copy)
+pub struct Fixup {
+    pub pos: u64
+    pub kind: u64
+    pub target: u64
+}
+
+pub struct StrLit {
+    pub text: str
+}
+
+pub struct LoopCtx {
+    pub break_jumps: Vec<u64>
+    pub continue_jumps: Vec<u64>
+}
+
+pub struct Gen {
+    pub code: Vec<u8>
+    pub fixups: Vec<Fixup>
+    pub strings: Vec<StrLit>
+    pub fn_offsets: Vec<u64>
+    pub rt_offsets: Vec<u64>
+    pub loops: Vec<LoopCtx>
+    pub entry_offset: u64
+    pub cur_ret_ty: u64
+    pub s_true: u64
+    pub s_false: u64
+    pub s_nl: u64
+    pub s_minus: u64
+    pub s_div_zero: u64
+    pub s_div_overflow: u64
+    pub diags: Vec<Diag>
+}
+
+pub struct CompileResult {
+    pub ok: bool
+    pub binary: Vec<u8>
+    pub diags: Vec<Diag>
+}
+
+fn new_gen() -> Gen {
+    Gen {
+        code: [], fixups: [], strings: [], fn_offsets: [], rt_offsets: [], loops: [],
+        entry_offset: 0, cur_ret_ty: TY_VOID,
+        s_true: 0, s_false: 0, s_nl: 0, s_minus: 0, s_div_zero: 0, s_div_overflow: 0,
+        diags: [],
+    }
+}
+
+fn e8(mut g: Gen, b: u8) {
+    g.code.push(b)
+}
+
+fn e32(mut g: Gen, v: u64) {
+    e8(mut g, (v & 255).to_u8())
+    e8(mut g, ((v >> 8) & 255).to_u8())
+    e8(mut g, ((v >> 16) & 255).to_u8())
+    e8(mut g, ((v >> 24) & 255).to_u8())
+}
+
+fn e64(mut g: Gen, v: u64) {
+    e8(mut g, (v & 255).to_u8())
+    e8(mut g, ((v >> 8) & 255).to_u8())
+    e8(mut g, ((v >> 16) & 255).to_u8())
+    e8(mut g, ((v >> 24) & 255).to_u8())
+    e8(mut g, ((v >> 32) & 255).to_u8())
+    e8(mut g, ((v >> 40) & 255).to_u8())
+    e8(mut g, ((v >> 48) & 255).to_u8())
+    e8(mut g, ((v >> 56) & 255).to_u8())
+}
+
+fn here(g: Gen) -> u64 {
+    g.code.len()
+}
+
+fn add_fixup(mut g: Gen, pos: u64, kind: u64, target: u64) {
+    g.fixups.push(Fixup { pos: pos, kind: kind, target: target })
+}
+
+fn emit_call_fix(mut g: Gen, kind: u64, target: u64) {
+    e8(mut g, 0xE8)
+    let pos = here(g)
+    e32(mut g, 0)
+    add_fixup(mut g, pos, kind, target)
+}
+
+fn emit_jmp_ph(mut g: Gen) -> u64 {
+    e8(mut g, 0xE9)
+    let pos = here(g)
+    e32(mut g, 0)
+    pos
+}
+
+fn emit_jcc_ph(mut g: Gen, cc: u64) -> u64 {
+    e8(mut g, 0x0F)
+    e8(mut g, (0x80 + cc).to_u8())
+    let pos = here(g)
+    e32(mut g, 0)
+    pos
+}
+
+fn patch_u32(mut g: Gen, pos: u64, value: u64) {
+    g.code[pos] = (value & 255).to_u8()
+    g.code[pos + 1] = ((value >> 8) & 255).to_u8()
+    g.code[pos + 2] = ((value >> 16) & 255).to_u8()
+    g.code[pos + 3] = ((value >> 24) & 255).to_u8()
+}
+
+fn patch_u64(mut g: Gen, pos: u64, value: u64) {
+    g.code[pos] = (value & 255).to_u8()
+    g.code[pos + 1] = ((value >> 8) & 255).to_u8()
+    g.code[pos + 2] = ((value >> 16) & 255).to_u8()
+    g.code[pos + 3] = ((value >> 24) & 255).to_u8()
+    g.code[pos + 4] = ((value >> 32) & 255).to_u8()
+    g.code[pos + 5] = ((value >> 40) & 255).to_u8()
+    g.code[pos + 6] = ((value >> 48) & 255).to_u8()
+    g.code[pos + 7] = ((value >> 56) & 255).to_u8()
+}
+
+fn patch_rel32(mut g: Gen, pos: u64, target: u64) {
+    let rel = target.wrapping_sub(pos.wrapping_add(4))
+    patch_u32(mut g, pos, rel)
+}
+
+fn emit_jmp_to(mut g: Gen, target: u64) {
+    e8(mut g, 0xE9)
+    let next = here(g).wrapping_add(4)
+    let rel = target.wrapping_sub(next)
+    e32(mut g, rel)
+}
+
+fn emit_mov_rax_imm(mut g: Gen, value: u64) {
+    if value == 0 {
+        e8(mut g, 0x31)
+        e8(mut g, 0xC0)
+    } else if value <= 4294967295 {
+        e8(mut g, 0xB8)
+        e32(mut g, value)
+    } else {
+        e8(mut g, 0x48)
+        e8(mut g, 0xB8)
+        e64(mut g, value)
+    }
+}
+
+fn add_string(mut g: Gen, text: str) -> u64 {
+    for i in 0..g.strings.len() {
+        if g.strings[i].text == text {
+            return i
+        }
+    }
+    let id = g.strings.len()
+    g.strings.push(StrLit { text: text.clone() })
+    id
+}
+
+fn emit_mov_rax_str(mut g: Gen, str_id: u64) {
+    e8(mut g, 0x48)
+    e8(mut g, 0xB8)
+    let pos = here(g)
+    e64(mut g, 0)
+    add_fixup(mut g, pos, FIX_ABS_STR, str_id)
+}
+
+fn emit_test_rax(mut g: Gen) {
+    e8(mut g, 0x48)
+    e8(mut g, 0x85)
+    e8(mut g, 0xC0)
+}
+
+fn emit_test_rcx(mut g: Gen) {
+    e8(mut g, 0x48)
+    e8(mut g, 0x85)
+    e8(mut g, 0xC9)
+}
+
+fn emit_ret(mut g: Gen) {
+    e8(mut g, 0xC3)
+}
+
+fn emit_setcc_al(mut g: Gen, cc: u64) {
+    e8(mut g, 0x0F)
+    e8(mut g, (0x90 + cc).to_u8())
+    e8(mut g, 0xC0)
+    e8(mut g, 0x0F)
+    e8(mut g, 0xB6)
+    e8(mut g, 0xC0)
+}
+
+fn rbp_disp(slot: u64) -> u64 {
+    (slot.wrapping_add(1)).wrapping_mul(8).wrapping_neg()
+}
+
+fn emit_store_slot(mut g: Gen, slot: u64) {
+    e8(mut g, 0x48)
+    e8(mut g, 0x89)
+    e8(mut g, 0x85)
+    e32(mut g, rbp_disp(slot))
+}
+
+fn emit_load_slot(mut g: Gen, slot: u64) {
+    e8(mut g, 0x48)
+    e8(mut g, 0x8B)
+    e8(mut g, 0x85)
+    e32(mut g, rbp_disp(slot))
+}
+
+fn emit_load_slot_rcx(mut g: Gen, slot: u64) {
+    e8(mut g, 0x48)
+    e8(mut g, 0x8B)
+    e8(mut g, 0x8D)
+    e32(mut g, rbp_disp(slot))
+}
+
+fn align_up(v: u64, a: u64) -> u64 {
+    ((v + a - 1) / a) * a
+}
+
+// ---------------------------------------------------------------------------
+// Runtime helpers, emitted as native x86-64 before user code.
+// ---------------------------------------------------------------------------
+
+fn emit_rt_write_all(mut g: Gen) -> u64 {
+    let start = here(g)
+    // r8 = buffer, r9 = remaining length
+    e8(mut g, 0x49); e8(mut g, 0x89); e8(mut g, 0xF0)
+    e8(mut g, 0x49); e8(mut g, 0x89); e8(mut g, 0xD1)
+    let loop_pos = here(g)
+    e8(mut g, 0x4D); e8(mut g, 0x85); e8(mut g, 0xC9)
+    let jz_done = emit_jcc_ph(mut g, CC_E)
+    e8(mut g, 0xB8); e32(mut g, 1)
+    e8(mut g, 0xBF); e32(mut g, 1)
+    e8(mut g, 0x4C); e8(mut g, 0x89); e8(mut g, 0xC6)
+    e8(mut g, 0x4C); e8(mut g, 0x89); e8(mut g, 0xCA)
+    e8(mut g, 0x0F); e8(mut g, 0x05)
+    emit_test_rax(mut g)
+    let jle_done = emit_jcc_ph(mut g, CC_LE)
+    e8(mut g, 0x49); e8(mut g, 0x01); e8(mut g, 0xC0)
+    e8(mut g, 0x49); e8(mut g, 0x29); e8(mut g, 0xC1)
+    emit_jmp_to(mut g, loop_pos)
+    let done = here(g)
+    patch_rel32(mut g, jz_done, done)
+    patch_rel32(mut g, jle_done, done)
+    emit_ret(mut g)
+    start
+}
+
+fn emit_rt_print_str(mut g: Gen) -> u64 {
+    let start = here(g)
+    // rax = pointer to descriptor { ptr, len }
+    e8(mut g, 0x48); e8(mut g, 0x8B); e8(mut g, 0x30)
+    e8(mut g, 0x48); e8(mut g, 0x8B); e8(mut g, 0x50); e8(mut g, 0x08)
+    emit_call_fix(mut g, FIX_CALL_RT, RT_WRITE_ALL)
+    emit_ret(mut g)
+    start
+}
+
+fn emit_rt_print_u64(mut g: Gen) -> u64 {
+    let start = here(g)
+    // buffer = [rsp .. rsp+32); digits are written backwards from rcx
+    e8(mut g, 0x48); e8(mut g, 0x81); e8(mut g, 0xEC); e32(mut g, 32)
+    e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xE1)
+    e8(mut g, 0x48); e8(mut g, 0x83); e8(mut g, 0xC1); e8(mut g, 32)
+    e8(mut g, 0x41); e8(mut g, 0xB9); e32(mut g, 10)
+    let loop_pos = here(g)
+    e8(mut g, 0x31); e8(mut g, 0xD2)
+    e8(mut g, 0x49); e8(mut g, 0xF7); e8(mut g, 0xF1)
+    e8(mut g, 0x80); e8(mut g, 0xC2); e8(mut g, 48)
+    e8(mut g, 0x48); e8(mut g, 0xFF); e8(mut g, 0xC9)
+    e8(mut g, 0x88); e8(mut g, 0x11)
+    emit_test_rax(mut g)
+    let jnz_loop = emit_jcc_ph(mut g, CC_NE)
+    patch_rel32(mut g, jnz_loop, loop_pos)
+    e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xCE)
+    e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xE2)
+    e8(mut g, 0x48); e8(mut g, 0x83); e8(mut g, 0xC2); e8(mut g, 32)
+    e8(mut g, 0x48); e8(mut g, 0x29); e8(mut g, 0xCA)
+    emit_call_fix(mut g, FIX_CALL_RT, RT_WRITE_ALL)
+    e8(mut g, 0x48); e8(mut g, 0x81); e8(mut g, 0xC4); e32(mut g, 32)
+    emit_ret(mut g)
+    start
+}
+
+fn emit_rt_print_i64(mut g: Gen) -> u64 {
+    let start = here(g)
+    emit_test_rax(mut g)
+    let jns_tail = emit_jcc_ph(mut g, CC_NS)
+    e8(mut g, 0x50)
+    emit_mov_rax_str(mut g, g.s_minus)
+    emit_call_fix(mut g, FIX_CALL_RT, RT_PRINT_STR)
+    e8(mut g, 0x58)
+    e8(mut g, 0x48); e8(mut g, 0xF7); e8(mut g, 0xD8)
+    let tail = here(g)
+    patch_rel32(mut g, jns_tail, tail)
+    emit_jmp_to(mut g, g.rt_offsets[RT_PRINT_U64])
+    start
+}
+
+fn emit_rt_print_bool(mut g: Gen) -> u64 {
+    let start = here(g)
+    emit_test_rax(mut g)
+    let jz_false = emit_jcc_ph(mut g, CC_E)
+    emit_mov_rax_str(mut g, g.s_true)
+    emit_call_fix(mut g, FIX_CALL_RT, RT_PRINT_STR)
+    emit_ret(mut g)
+    let false_pos = here(g)
+    patch_rel32(mut g, jz_false, false_pos)
+    emit_mov_rax_str(mut g, g.s_false)
+    emit_call_fix(mut g, FIX_CALL_RT, RT_PRINT_STR)
+    emit_ret(mut g)
+    start
+}
+
+fn emit_rt_print_nl(mut g: Gen) -> u64 {
+    let start = here(g)
+    emit_mov_rax_str(mut g, g.s_nl)
+    emit_call_fix(mut g, FIX_CALL_RT, RT_PRINT_STR)
+    emit_ret(mut g)
+    start
+}
+
+fn emit_rt_str_eq(mut g: Gen) -> u64 {
+    let start = here(g)
+    // rax = left descriptor, rdi = right descriptor -> eax = 0 or 1
+    e8(mut g, 0x48); e8(mut g, 0x8B); e8(mut g, 0x48); e8(mut g, 0x08)
+    e8(mut g, 0x48); e8(mut g, 0x3B); e8(mut g, 0x4F); e8(mut g, 0x08)
+    let jne_no1 = emit_jcc_ph(mut g, CC_NE)
+    e8(mut g, 0x48); e8(mut g, 0x8B); e8(mut g, 0x30)
+    e8(mut g, 0x48); e8(mut g, 0x8B); e8(mut g, 0x17)
+    let loop_pos = here(g)
+    emit_test_rcx(mut g)
+    let jz_yes = emit_jcc_ph(mut g, CC_E)
+    e8(mut g, 0x8A); e8(mut g, 0x06)
+    e8(mut g, 0x3A); e8(mut g, 0x02)
+    let jne_no2 = emit_jcc_ph(mut g, CC_NE)
+    e8(mut g, 0x48); e8(mut g, 0xFF); e8(mut g, 0xC6)
+    e8(mut g, 0x48); e8(mut g, 0xFF); e8(mut g, 0xC2)
+    e8(mut g, 0x48); e8(mut g, 0xFF); e8(mut g, 0xC9)
+    emit_jmp_to(mut g, loop_pos)
+    let yes_pos = here(g)
+    patch_rel32(mut g, jz_yes, yes_pos)
+    e8(mut g, 0xB8); e32(mut g, 1)
+    emit_ret(mut g)
+    let no_pos = here(g)
+    patch_rel32(mut g, jne_no1, no_pos)
+    patch_rel32(mut g, jne_no2, no_pos)
+    e8(mut g, 0x31); e8(mut g, 0xC0)
+    emit_ret(mut g)
+    start
+}
+
+fn emit_rt_fatal(mut g: Gen) -> u64 {
+    let start = here(g)
+    // rax = message descriptor; write to stderr, then exit with code 99
+    e8(mut g, 0x48); e8(mut g, 0x8B); e8(mut g, 0x30)
+    e8(mut g, 0x48); e8(mut g, 0x8B); e8(mut g, 0x50); e8(mut g, 0x08)
+    e8(mut g, 0xB8); e32(mut g, 1)
+    e8(mut g, 0xBF); e32(mut g, 2)
+    e8(mut g, 0x0F); e8(mut g, 0x05)
+    e8(mut g, 0xB8); e32(mut g, 60)
+    e8(mut g, 0xBF); e32(mut g, 99)
+    e8(mut g, 0x0F); e8(mut g, 0x05)
+    emit_ret(mut g)
+    start
+}
+
+fn emit_rt_panic_stub(mut g: Gen, string_id: u64) -> u64 {
+    let start = here(g)
+    emit_mov_rax_str(mut g, string_id)
+    emit_call_fix(mut g, FIX_CALL_RT, RT_FATAL)
+    emit_ret(mut g)
+    start
+}
+
+fn emit_runtime(mut g: Gen) {
+    g.s_true = add_string(mut g, "true")
+    g.s_false = add_string(mut g, "false")
+    g.s_nl = add_string(mut g, "\n")
+    g.s_minus = add_string(mut g, "-")
+    g.s_div_zero = add_string(mut g, "Nuzzle runtime error: division by zero\n")
+    g.s_div_overflow = add_string(mut g, "Nuzzle runtime error: integer overflow in division\n")
+    g.rt_offsets.push(emit_rt_write_all(mut g))
+    g.rt_offsets.push(emit_rt_print_str(mut g))
+    g.rt_offsets.push(emit_rt_print_u64(mut g))
+    g.rt_offsets.push(emit_rt_print_i64(mut g))
+    g.rt_offsets.push(emit_rt_print_bool(mut g))
+    g.rt_offsets.push(emit_rt_print_nl(mut g))
+    g.rt_offsets.push(emit_rt_str_eq(mut g))
+    g.rt_offsets.push(emit_rt_fatal(mut g))
+    g.rt_offsets.push(emit_rt_panic_stub(mut g, g.s_div_zero))
+    g.rt_offsets.push(emit_rt_panic_stub(mut g, g.s_div_overflow))
+}
+
+// ---------------------------------------------------------------------------
+// Expression and statement lowering.
+// ---------------------------------------------------------------------------
+
+/// Applies an integer/boolean binary operator. Left is in rcx, right is in rax.
+/// The result is left in rax.
+fn emit_binary_core(mut g: Gen, op: u64, operand_ty: u64) {
+    let signed = operand_ty == TY_I64 || operand_ty == TY_LIT
+    if op == TK_PLUS {
+        e8(mut g, 0x48); e8(mut g, 0x01); e8(mut g, 0xC8)
+    } else if op == TK_MINUS {
+        e8(mut g, 0x48); e8(mut g, 0x29); e8(mut g, 0xC1)
+        e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xC8)
+    } else if op == TK_STAR {
+        e8(mut g, 0x48); e8(mut g, 0x0F); e8(mut g, 0xAF); e8(mut g, 0xC1)
+    } else if op == TK_AMP {
+        e8(mut g, 0x48); e8(mut g, 0x21); e8(mut g, 0xC8)
+    } else if op == TK_PIPE {
+        e8(mut g, 0x48); e8(mut g, 0x09); e8(mut g, 0xC8)
+    } else if op == TK_CARET {
+        e8(mut g, 0x48); e8(mut g, 0x31); e8(mut g, 0xC8)
+    } else if op == TK_SHL || op == TK_SHR {
+        e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xC2)
+        e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xC8)
+        e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xD1)
+        e8(mut g, 0x48); e8(mut g, 0xD3)
+        if op == TK_SHL {
+            e8(mut g, 0xE0)
+        } else if signed {
+            e8(mut g, 0xF8)
+        } else {
+            e8(mut g, 0xE8)
+        }
+    } else if op == TK_SLASH || op == TK_PERCENT {
+        // rax = left, rcx = right
+        e8(mut g, 0x48); e8(mut g, 0x91)
+        emit_test_rcx(mut g)
+        let jz_zero = emit_jcc_ph(mut g, CC_E)
+        patch_rel32(mut g, jz_zero, g.rt_offsets[RT_DIV_ZERO])
+        if signed {
+            e8(mut g, 0x48); e8(mut g, 0x83); e8(mut g, 0xF9); e8(mut g, 0xFF)
+            let jne_normal = emit_jcc_ph(mut g, CC_NE)
+            e8(mut g, 0x48); e8(mut g, 0xBA); e64(mut g, INT64_MIN_BITS)
+            e8(mut g, 0x48); e8(mut g, 0x39); e8(mut g, 0xD0)
+            let je_over = emit_jcc_ph(mut g, CC_E)
+            patch_rel32(mut g, je_over, g.rt_offsets[RT_DIV_OVERFLOW])
+            let normal_pos = here(g)
+            patch_rel32(mut g, jne_normal, normal_pos)
+            e8(mut g, 0x48); e8(mut g, 0x99)
+            e8(mut g, 0x48); e8(mut g, 0xF7); e8(mut g, 0xF9)
+        } else {
+            e8(mut g, 0x31); e8(mut g, 0xD2)
+            e8(mut g, 0x48); e8(mut g, 0xF7); e8(mut g, 0xF1)
+        }
+        if op == TK_PERCENT {
+            e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xD0)
+        }
+    } else if op == TK_EQ || op == TK_NE || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE {
+        e8(mut g, 0x48); e8(mut g, 0x39); e8(mut g, 0xC1)
+        let cc: u64 = if op == TK_EQ {
+            CC_E
+        } else if op == TK_NE {
+            CC_NE
+        } else if op == TK_LT {
+            if signed { CC_L } else { CC_B }
+        } else if op == TK_LE {
+            if signed { CC_LE } else { CC_BE }
+        } else if op == TK_GT {
+            if signed { CC_G } else { CC_A }
+        } else {
+            if signed { CC_GE } else { CC_AE }
+        }
+        emit_setcc_al(mut g, cc)
+    }
+}
+
+fn emit_expr(c: Compiler, mut g: Gen, eid: u64) {
+    let kind = c.exprs[eid].kind
+    if kind == EX_INT {
+        emit_mov_rax_imm(mut g, c.exprs[eid].num)
+    } else if kind == EX_BOOL {
+        emit_mov_rax_imm(mut g, c.exprs[eid].num)
+    } else if kind == EX_STR {
+        let text = c.exprs[eid].text.clone()
+        let sid = add_string(mut g, text)
+        emit_mov_rax_str(mut g, sid)
+    } else if kind == EX_VAR {
+        emit_load_slot(mut g, c.exprs[eid].a)
+    } else if kind == EX_UNARY {
+        let op = c.exprs[eid].c
+        let operand = c.exprs[eid].a
+        emit_expr(c, mut g, operand)
+        if op == TK_MINUS {
+            e8(mut g, 0x48); e8(mut g, 0xF7); e8(mut g, 0xD8)
+        } else if op == TK_TILDE {
+            e8(mut g, 0x48); e8(mut g, 0xF7); e8(mut g, 0xD0)
+        } else {
+            emit_test_rax(mut g)
+            emit_setcc_al(mut g, CC_E)
+        }
+    } else if kind == EX_BINARY {
+        let op = c.exprs[eid].c
+        let l = c.exprs[eid].a
+        let r = c.exprs[eid].b
+        let lty = c.exprs[l].ty
+        if lty == TY_LIT { lty = TY_I64 }
+        if op == TK_LAND {
+            emit_expr(c, mut g, l)
+            emit_test_rax(mut g)
+            let jz_false = emit_jcc_ph(mut g, CC_E)
+            emit_expr(c, mut g, r)
+            emit_test_rax(mut g)
+            emit_setcc_al(mut g, CC_NE)
+            let jmp_end = emit_jmp_ph(mut g)
+            let false_pos = here(g)
+            patch_rel32(mut g, jz_false, false_pos)
+            e8(mut g, 0x31); e8(mut g, 0xC0)
+            let end_pos = here(g)
+            patch_rel32(mut g, jmp_end, end_pos)
+        } else if op == TK_LOR {
+            emit_expr(c, mut g, l)
+            emit_test_rax(mut g)
+            let jnz_true = emit_jcc_ph(mut g, CC_NE)
+            emit_expr(c, mut g, r)
+            emit_test_rax(mut g)
+            emit_setcc_al(mut g, CC_NE)
+            let jmp_end = emit_jmp_ph(mut g)
+            let true_pos = here(g)
+            patch_rel32(mut g, jnz_true, true_pos)
+            emit_mov_rax_imm(mut g, 1)
+            let end_pos = here(g)
+            patch_rel32(mut g, jmp_end, end_pos)
+        } else if lty == TY_STR && (op == TK_EQ || op == TK_NE) {
+            emit_expr(c, mut g, l)
+            e8(mut g, 0x50)
+            emit_expr(c, mut g, r)
+            e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xC7)
+            e8(mut g, 0x58)
+            emit_call_fix(mut g, FIX_CALL_RT, RT_STR_EQ)
+            if op == TK_NE {
+                e8(mut g, 0x83); e8(mut g, 0xF0); e8(mut g, 0x01)
+            }
+        } else {
+            emit_expr(c, mut g, l)
+            e8(mut g, 0x50)
+            emit_expr(c, mut g, r)
+            e8(mut g, 0x59)
+            emit_binary_core(mut g, op, lty)
+        }
+    } else if kind == EX_CALL {
+        let name = c.exprs[eid].text.clone()
+        let astart = c.exprs[eid].start
+        let acount = c.exprs[eid].count
+        if name == "len" {
+            let arg = c.eargs[astart]
+            emit_expr(c, mut g, arg)
+            e8(mut g, 0x48); e8(mut g, 0x8B); e8(mut g, 0x40); e8(mut g, 0x08)
+        } else if name == "print" || name == "println" {
+            if acount == 0 {
+                emit_call_fix(mut g, FIX_CALL_RT, RT_PRINT_NL)
+            } else {
+                let arg = c.eargs[astart]
+                let aty = c.exprs[arg].ty
+                emit_expr(c, mut g, arg)
+                if aty == TY_STR {
+                    emit_call_fix(mut g, FIX_CALL_RT, RT_PRINT_STR)
+                } else if aty == TY_U64 {
+                    emit_call_fix(mut g, FIX_CALL_RT, RT_PRINT_U64)
+                } else if aty == TY_BOOL {
+                    emit_call_fix(mut g, FIX_CALL_RT, RT_PRINT_BOOL)
+                } else {
+                    emit_call_fix(mut g, FIX_CALL_RT, RT_PRINT_I64)
+                }
+                if name == "println" {
+                    emit_call_fix(mut g, FIX_CALL_RT, RT_PRINT_NL)
+                }
+            }
+        } else {
+            let found = c.fn_map.lookup(name)
+            let fidx = found ?? 0
+            for i in 0..acount {
+                let arg = c.eargs[astart + i]
+                emit_expr(c, mut g, arg)
+                e8(mut g, 0x50)
+            }
+            emit_call_fix(mut g, FIX_CALL_FN, fidx)
+            if acount > 0 {
+                e8(mut g, 0x48); e8(mut g, 0x81); e8(mut g, 0xC4); e32(mut g, acount * 8)
+            }
+        }
+    }
+}
+
+fn loop_ctx_empty() -> LoopCtx {
+    LoopCtx { break_jumps: [], continue_jumps: [] }
+}
+
+fn emit_epilogue(mut g: Gen) {
+    e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xEC)
+    e8(mut g, 0x5D)
+    emit_ret(mut g)
+}
+
+fn emit_stmt(c: Compiler, mut g: Gen, sid: u64) {
+    let kind = c.stmts[sid].kind
+    if kind == ST_LET || kind == ST_VAR {
+        let init = c.stmts[sid].expr
+        let slot = c.stmts[sid].slot
+        emit_expr(c, mut g, init)
+        emit_store_slot(mut g, slot)
+    } else if kind == ST_ASSIGN {
+        let rhs = c.stmts[sid].expr
+        let slot = c.stmts[sid].slot
+        let op = c.stmts[sid].assign_op
+        let ty = c.stmts[sid].ty
+        if op == 0 {
+            emit_expr(c, mut g, rhs)
+        } else {
+            emit_load_slot(mut g, slot)
+            e8(mut g, 0x50)
+            emit_expr(c, mut g, rhs)
+            e8(mut g, 0x59)
+            emit_binary_core(mut g, op, ty)
+        }
+        emit_store_slot(mut g, slot)
+    } else if kind == ST_IF {
+        let bstart = c.stmts[sid].branch_start
+        let bcount = c.stmts[sid].branch_count
+        let estart = c.stmts[sid].else_start
+        let ecount = c.stmts[sid].else_count
+        let end_jumps: Vec<u64> = []
+        for bi in 0..bcount {
+            let bidx = bstart + bi
+            let cond = c.branches[bidx].cond
+            let bs = c.branches[bidx].body_start
+            let bc = c.branches[bidx].body_count
+            emit_expr(c, mut g, cond)
+            emit_test_rax(mut g)
+            let jz_next = emit_jcc_ph(mut g, CC_E)
+            emit_block(c, mut g, bs, bc)
+            let jmp_end = emit_jmp_ph(mut g)
+            end_jumps.push(jmp_end)
+            let next_pos = here(g)
+            patch_rel32(mut g, jz_next, next_pos)
+        }
+        if ecount > 0 {
+            emit_block(c, mut g, estart, ecount)
+        }
+        let end_pos = here(g)
+        for i in 0..end_jumps.len() {
+            patch_rel32(mut g, end_jumps[i], end_pos)
+        }
+    } else if kind == ST_WHILE {
+        let cond = c.stmts[sid].expr
+        let bstart = c.stmts[sid].body_start
+        let bcount = c.stmts[sid].body_count
+        let loop_start = here(g)
+        emit_expr(c, mut g, cond)
+        emit_test_rax(mut g)
+        let exit_jcc = emit_jcc_ph(mut g, CC_E)
+        g.loops.push(LoopCtx { break_jumps: [exit_jcc], continue_jumps: [] })
+        emit_block(c, mut g, bstart, bcount)
+        let ctx = g.loops.pop() ?? loop_ctx_empty()
+        for i in 0..ctx.continue_jumps.len() {
+            patch_rel32(mut g, ctx.continue_jumps[i], loop_start)
+        }
+        emit_jmp_to(mut g, loop_start)
+        let end_pos = here(g)
+        for i in 0..ctx.break_jumps.len() {
+            patch_rel32(mut g, ctx.break_jumps[i], end_pos)
+        }
+    } else if kind == ST_FOR {
+        let start_e = c.stmts[sid].expr
+        let end_e = c.stmts[sid].expr2
+        let slot = c.stmts[sid].slot
+        let eslot = c.stmts[sid].slot2
+        let ty = c.stmts[sid].ty
+        let inclusive = c.stmts[sid].assign_op == 1
+        let bstart = c.stmts[sid].body_start
+        let bcount = c.stmts[sid].body_count
+        let signed = ty == TY_I64 || ty == TY_LIT
+        emit_expr(c, mut g, start_e)
+        emit_store_slot(mut g, slot)
+        emit_expr(c, mut g, end_e)
+        emit_store_slot(mut g, eslot)
+        let loop_start = here(g)
+        emit_load_slot(mut g, eslot)
+        emit_load_slot_rcx(mut g, slot)
+        e8(mut g, 0x48); e8(mut g, 0x39); e8(mut g, 0xC1)
+        let exit_cc: u64 = if inclusive {
+            if signed { CC_G } else { CC_A }
+        } else {
+            if signed { CC_GE } else { CC_AE }
+        }
+        let exit_jcc = emit_jcc_ph(mut g, exit_cc)
+        g.loops.push(LoopCtx { break_jumps: [exit_jcc], continue_jumps: [] })
+        emit_block(c, mut g, bstart, bcount)
+        let ctx = g.loops.pop() ?? loop_ctx_empty()
+        let continue_pos = here(g)
+        for i in 0..ctx.continue_jumps.len() {
+            patch_rel32(mut g, ctx.continue_jumps[i], continue_pos)
+        }
+        // For an inclusive range, stop before incrementing past the upper bound.
+        // This keeps `lo..=MAX` finite instead of wrapping the loop variable.
+        let equal_end_jump = NONE_ID
+        if inclusive {
+            emit_load_slot(mut g, eslot)
+            emit_load_slot_rcx(mut g, slot)
+            e8(mut g, 0x48); e8(mut g, 0x39); e8(mut g, 0xC1)
+            equal_end_jump = emit_jcc_ph(mut g, CC_E)
+        }
+        emit_load_slot(mut g, slot)
+        e8(mut g, 0x48); e8(mut g, 0xFF); e8(mut g, 0xC0)
+        emit_store_slot(mut g, slot)
+        emit_jmp_to(mut g, loop_start)
+        let end_pos = here(g)
+        if equal_end_jump != NONE_ID {
+            patch_rel32(mut g, equal_end_jump, end_pos)
+        }
+        for i in 0..ctx.break_jumps.len() {
+            patch_rel32(mut g, ctx.break_jumps[i], end_pos)
+        }
+    } else if kind == ST_BREAK || kind == ST_CONTINUE {
+        if g.loops.len() > 0 {
+            let jump = emit_jmp_ph(mut g)
+            let top = g.loops.len() - 1
+            if kind == ST_BREAK {
+                g.loops[top].break_jumps.push(jump)
+            } else {
+                g.loops[top].continue_jumps.push(jump)
+            }
+        }
+    } else if kind == ST_RETURN {
+        let value = c.stmts[sid].expr
+        if value != NONE_ID {
+            emit_expr(c, mut g, value)
+        } else if g.cur_ret_ty == TY_VOID {
+            e8(mut g, 0x31); e8(mut g, 0xC0)
+        }
+        emit_epilogue(mut g)
+    } else if kind == ST_BLOCK {
+        emit_block(c, mut g, c.stmts[sid].body_start, c.stmts[sid].body_count)
+    } else if kind == ST_EXPR {
+        emit_expr(c, mut g, c.stmts[sid].expr)
+    }
+}
+
+fn emit_block(c: Compiler, mut g: Gen, start: u64, count: u64) {
+    for i in 0..count {
+        let sid = c.body_ids[start + i]
+        emit_stmt(c, mut g, sid)
+    }
+}
+
+fn emit_function(c: Compiler, mut g: Gen, fidx: u64) {
+    let pstart = c.functions[fidx].param_start
+    let pcount = c.functions[fidx].param_count
+    let bstart = c.functions[fidx].body_start
+    let bcount = c.functions[fidx].body_count
+    let locals = c.functions[fidx].locals
+    let ret_ty = c.functions[fidx].ret_ty
+    g.cur_ret_ty = ret_ty
+    e8(mut g, 0x55)
+    e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xE5)
+    let frame = align_up(locals * 8, 16)
+    if frame > 0 {
+        e8(mut g, 0x48); e8(mut g, 0x81); e8(mut g, 0xEC); e32(mut g, frame)
+    }
+    for i in 0..pcount {
+        let pi = pstart + i
+        let slot = c.params[pi].slot
+        let src_disp = 16 + 8 * (pcount - 1 - i)
+        e8(mut g, 0x48); e8(mut g, 0x8B); e8(mut g, 0x85); e32(mut g, src_disp)
+        emit_store_slot(mut g, slot)
+    }
+    emit_block(c, mut g, bstart, bcount)
+    // Safe fallback value; the checker guarantees a return for non-void functions.
+    e8(mut g, 0x31); e8(mut g, 0xC0)
+    emit_epilogue(mut g)
+}
+
+fn find_main(c: Compiler) -> u64 {
+    for i in 0..c.functions.len() {
+        if c.functions[i].name == "main" {
+            return i
+        }
+    }
+    0
+}
+
+/// Generates code, calls, and runtime. Returns the Gen with all code fixups resolved.
+fn generate_code(c: Compiler) -> Gen {
+    let g = new_gen()
+    emit_runtime(mut g)
+    g.entry_offset = here(g)
+    emit_call_fix(mut g, FIX_CALL_FN, find_main(c))
+    e8(mut g, 0x48); e8(mut g, 0x89); e8(mut g, 0xC7)
+    e8(mut g, 0xB8); e32(mut g, 60)
+    e8(mut g, 0x0F); e8(mut g, 0x05)
+    for fidx in 0..c.functions.len() {
+        g.fn_offsets.push(here(g))
+        emit_function(c, mut g, fidx)
+    }
+    let fix_count = g.fixups.len()
+    for i in 0..fix_count {
+        let kind = g.fixups[i].kind
+        let pos = g.fixups[i].pos
+        let target = g.fixups[i].target
+        if kind == FIX_CALL_FN {
+            let addr = g.fn_offsets[target]
+            patch_rel32(mut g, pos, addr)
+        } else if kind == FIX_CALL_RT {
+            let addr = g.rt_offsets[target]
+            patch_rel32(mut g, pos, addr)
+        }
+    }
+    g
+}
+
+// ---------------------------------------------------------------------------
+// ELF64 output.
+// ---------------------------------------------------------------------------
+
+fn push_u16_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 32) & 255).to_u8())
+    out.push(((v >> 40) & 255).to_u8())
+    out.push(((v >> 48) & 255).to_u8())
+    out.push(((v >> 56) & 255).to_u8())
+}
+
+fn pad_to(mut out: Vec<u8>, offset: u64) {
+    if out.len() < offset {
+        out.resize_u8(offset, 0)
+    }
+}
+
+fn set_u64_le(mut buf: Vec<u8>, pos: u64, v: u64) {
+    buf[pos] = (v & 255).to_u8()
+    buf[pos + 1] = ((v >> 8) & 255).to_u8()
+    buf[pos + 2] = ((v >> 16) & 255).to_u8()
+    buf[pos + 3] = ((v >> 24) & 255).to_u8()
+    buf[pos + 4] = ((v >> 32) & 255).to_u8()
+    buf[pos + 5] = ((v >> 40) & 255).to_u8()
+    buf[pos + 6] = ((v >> 48) & 255).to_u8()
+    buf[pos + 7] = ((v >> 56) & 255).to_u8()
+}
+
+fn write_phdr(mut out: Vec<u8>, flags: u64, offset: u64, vaddr: u64, filesz: u64, memsz: u64) {
+    push_u32_le(mut out, 1)
+    push_u32_le(mut out, flags)
+    push_u64_le(mut out, offset)
+    push_u64_le(mut out, vaddr)
+    push_u64_le(mut out, vaddr)
+    push_u64_le(mut out, filesz)
+    push_u64_le(mut out, memsz)
+    push_u64_le(mut out, 4096)
+}
+
+fn write_shdr(mut out: Vec<u8>, name: u64, stype: u64, flags: u64, addr: u64, offset: u64, size: u64, align: u64) {
+    push_u32_le(mut out, name)
+    push_u32_le(mut out, stype)
+    push_u64_le(mut out, flags)
+    push_u64_le(mut out, addr)
+    push_u64_le(mut out, offset)
+    push_u64_le(mut out, size)
+    push_u32_le(mut out, 0)
+    push_u32_le(mut out, 0)
+    push_u64_le(mut out, align)
+    push_u64_le(mut out, 0)
+}
+
+fn build_elf(mut g: Gen) -> Vec<u8> {
+    let code_len = g.code.len()
+    let code_off = ELF_CODE_OFF
+    let data_off = align_up(code_off + code_len, 4096)
+
+    // Lay out read-only data: descriptors first (16 zero bytes), then string bytes.
+    let data: Vec<u8> = []
+    let desc_offs: Vec<u64> = []
+    let bytes_offs: Vec<u64> = []
+    let str_lens: Vec<u64> = []
+    for i in 0..g.strings.len() {
+        while data.len() % 8 != 0 {
+            data.push(0)
+        }
+        let desc_at = data.len()
+        desc_offs.push(desc_at)
+        for j in 0..16 {
+            data.push(0)
+        }
+        let bytes_at = data.len()
+        bytes_offs.push(bytes_at)
+        let text = g.strings[i].text.clone()
+        let n = text.len()
+        str_lens.push(n)
+        for j in 0..n {
+            data.push(text.byte(j))
+        }
+    }
+
+    // Patch absolute string descriptor addresses in code.
+    for i in 0..g.fixups.len() {
+        if g.fixups[i].kind == FIX_ABS_STR {
+            let pos = g.fixups[i].pos
+            let sid = g.fixups[i].target
+            let desc_addr = ELF_BASE + data_off + desc_offs[sid]
+            patch_u64(mut g, pos, desc_addr)
+        }
+    }
+
+    // Fill descriptors with byte addresses and lengths.
+    for i in 0..g.strings.len() {
+        let desc_at = desc_offs[i]
+        let bytes_addr = ELF_BASE + data_off + bytes_offs[i]
+        set_u64_le(mut data, desc_at, bytes_addr)
+        set_u64_le(mut data, desc_at + 8, str_lens[i])
+    }
+
+    let data_len = data.len()
+    let shstr_off = align_up(data_off + data_len, 8)
+    let shstr = "\0.text\0.rodata\0.shstrtab\0"
+    let shstr_len = shstr.len()
+    let shoff = align_up(shstr_off + shstr_len, 8)
+    let total = shoff + 4 * 64
+
+    let out: Vec<u8> = []
+    // ELF header
+    out.push(0x7F); out.push(0x45); out.push(0x4C); out.push(0x46)
+    out.push(2); out.push(1); out.push(1); out.push(0)
+    for i in 0..8 { out.push(0) }
+    push_u16_le(mut out, 2)
+    push_u16_le(mut out, 62)
+    push_u32_le(mut out, 1)
+    push_u64_le(mut out, ELF_BASE + code_off + g.entry_offset)
+    push_u64_le(mut out, 64)
+    push_u64_le(mut out, shoff)
+    push_u32_le(mut out, 0)
+    push_u16_le(mut out, 64)
+    push_u16_le(mut out, 56)
+    push_u16_le(mut out, 2)
+    push_u16_le(mut out, 64)
+    push_u16_le(mut out, 4)
+    push_u16_le(mut out, 3)
+    // Program headers: RX text segment (headers + code), R rodata segment.
+    write_phdr(mut out, 5, 0, ELF_BASE, code_off + code_len, code_off + code_len)
+    write_phdr(mut out, 4, data_off, ELF_BASE + data_off, data_len, data_len)
+    pad_to(mut out, code_off)
+    for i in 0..code_len { out.push(g.code[i]) }
+    pad_to(mut out, data_off)
+    for i in 0..data_len { out.push(data[i]) }
+    pad_to(mut out, shstr_off)
+    for i in 0..shstr_len { out.push(shstr.byte(i)) }
+    pad_to(mut out, shoff)
+    // Section headers: null, .text, .rodata, .shstrtab
+    write_shdr(mut out, 0, 0, 0, 0, 0, 0, 0)
+    write_shdr(mut out, 1, 1, 6, ELF_BASE + code_off, code_off, code_len, 16)
+    write_shdr(mut out, 7, 1, 2, ELF_BASE + data_off, data_off, data_len, 8)
+    write_shdr(mut out, 15, 3, 0, 0, shstr_off, shstr_len, 1)
+    pad_to(mut out, total)
+    out
+}
+
+/// Full front end and back end: source text to diagnostics or a static ELF binary.
+pub fn compile_source(source: str) -> CompileResult {
+    let c = new_compiler(source)
+    if c.diags.len() == 0 {
+        parse_program(mut c)
+        if c.diags.len() == 0 {
+            check_program(mut c)
+        }
+    }
+    if c.diags.len() > 0 {
+        return CompileResult { ok: false, binary: [], diags: c.diags }
+    }
+    let g = generate_code(c)
+    let bytes = build_elf(mut g)
+    CompileResult { ok: true, binary: bytes, diags: [] }
+}
+
+test "codegen produces a valid-looking ELF header" {
+    let r = compile_source("fn main() -> i64 { return 42 }")
+    assert r.ok
+    assert r.binary.len() > 4096
+    assert r.binary[0] == 0x7F
+    assert r.binary[1] == 0x45
+    assert r.binary[2] == 0x4C
+    assert r.binary[3] == 0x46
+    assert r.binary[4] == 2
+    assert r.binary[5] == 1
+    assert r.binary[16] == 2
+    assert r.binary[18] == 62
+}
+
+test "pipeline stops at semantic errors before codegen" {
+    let r = compile_source("fn main() -> i64 { return missing }")
+    assert !r.ok
+    assert r.binary.len() == 0
+    assert r.diags.len() == 1
+    assert r.diags[0].code == "NUZ3002"
+}
