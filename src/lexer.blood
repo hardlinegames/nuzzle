@@ -1,0 +1,599 @@
+/// Nuzzle compiler: diagnostics, tokens, and lexer.
+namespace nuzzle
+
+/// Stable error code families:
+///   NUZ1xxx: lexical errors
+///   NUZ2xxx: syntax errors
+///   NUZ3xxx: semantic errors
+pub struct Diag {
+    pub code: str
+    pub message: str
+    pub hint: str
+    pub line: u64
+    pub col: u64
+    pub length: u64
+}
+
+pub fn make_diag(code: str, message: str, hint: str, line: u64, col: u64, length: u64) -> Diag {
+    Diag { code: code.clone(), message: message.clone(), hint: hint.clone(), line: line, col: col, length: length }
+}
+
+pub const TK_EOF: u64 = 0
+pub const TK_IDENT: u64 = 1
+pub const TK_INT: u64 = 2
+pub const TK_STRING: u64 = 3
+
+pub const TK_FN: u64 = 10
+pub const TK_LET: u64 = 11
+pub const TK_VAR: u64 = 12
+pub const TK_IF: u64 = 13
+pub const TK_ELSE: u64 = 14
+pub const TK_WHILE: u64 = 15
+pub const TK_FOR: u64 = 16
+pub const TK_IN: u64 = 17
+pub const TK_BREAK: u64 = 18
+pub const TK_CONTINUE: u64 = 19
+pub const TK_RETURN: u64 = 20
+pub const TK_TRUE: u64 = 21
+pub const TK_FALSE: u64 = 22
+pub const TK_I64: u64 = 23
+pub const TK_U64: u64 = 24
+pub const TK_BOOL: u64 = 25
+pub const TK_STR: u64 = 26
+
+pub const TK_LPAREN: u64 = 30
+pub const TK_RPAREN: u64 = 31
+pub const TK_LBRACE: u64 = 32
+pub const TK_RBRACE: u64 = 33
+pub const TK_COMMA: u64 = 34
+pub const TK_COLON: u64 = 35
+pub const TK_ARROW: u64 = 36
+
+pub const TK_ASSIGN: u64 = 40
+pub const TK_PLUS: u64 = 41
+pub const TK_MINUS: u64 = 42
+pub const TK_STAR: u64 = 43
+pub const TK_SLASH: u64 = 44
+pub const TK_PERCENT: u64 = 45
+pub const TK_EQ: u64 = 46
+pub const TK_NE: u64 = 47
+pub const TK_LT: u64 = 48
+pub const TK_LE: u64 = 49
+pub const TK_GT: u64 = 50
+pub const TK_GE: u64 = 51
+pub const TK_LAND: u64 = 52
+pub const TK_LOR: u64 = 53
+pub const TK_BANG: u64 = 54
+pub const TK_AMP: u64 = 55
+pub const TK_PIPE: u64 = 56
+pub const TK_CARET: u64 = 57
+pub const TK_TILDE: u64 = 58
+pub const TK_SHL: u64 = 59
+pub const TK_SHR: u64 = 60
+pub const TK_DOTDOT: u64 = 61
+pub const TK_DOTDOTEQ: u64 = 62
+pub const TK_SEMI: u64 = 63
+
+pub const TK_PLUSEQ: u64 = 70
+pub const TK_MINUSEQ: u64 = 71
+pub const TK_STAREQ: u64 = 72
+pub const TK_SLASHEQ: u64 = 73
+pub const TK_PERCENTEQ: u64 = 74
+pub const TK_AMPEQ: u64 = 75
+pub const TK_PIPEEQ: u64 = 76
+pub const TK_CARETEQ: u64 = 77
+pub const TK_SHLEQ: u64 = 78
+pub const TK_SHREQ: u64 = 79
+
+pub const TY_UNKNOWN: u64 = 0
+pub const TY_VOID: u64 = 1
+pub const TY_BOOL: u64 = 2
+pub const TY_STR: u64 = 3
+pub const TY_I64: u64 = 4
+pub const TY_U64: u64 = 5
+pub const TY_LIT: u64 = 6
+
+pub const NONE_ID: u64 = 18446744073709551615
+const U64_MAX_VALUE: u64 = 18446744073709551615
+
+pub struct Token {
+    pub kind: u64
+    pub text: str
+    pub num: u64
+    pub line: u64
+    pub col: u64
+    pub length: u64
+}
+
+pub struct LexOutput {
+    pub tokens: Vec<Token>
+    pub diags: Vec<Diag>
+}
+
+struct Lexer {
+    src: str
+    n: u64
+    pos: u64
+    line: u64
+    col: u64
+    tokens: Vec<Token>
+    diags: Vec<Diag>
+}
+
+fn ty_name(ty: u64) -> str {
+    if ty == TY_I64 { "i64" } else if ty == TY_U64 { "u64" } else if ty == TY_BOOL { "bool" } else if ty == TY_STR { "str" } else if ty == TY_VOID { "void" } else if ty == TY_LIT { "integer" } else { "unknown" }
+}
+
+fn type_tag_from_keyword(kind: u64) -> u64 {
+    if kind == TK_I64 { TY_I64 } else if kind == TK_U64 { TY_U64 } else if kind == TK_BOOL { TY_BOOL } else if kind == TK_STR { TY_STR } else { TY_UNKNOWN }
+}
+
+fn type_keyword_name(kind: u64) -> str {
+    if kind == TK_I64 { "i64" } else if kind == TK_U64 { "u64" } else if kind == TK_BOOL { "bool" } else if kind == TK_STR { "str" } else { "" }
+}
+
+fn keyword_kind(text: str) -> u64 {
+    if text == "fn" { TK_FN } else if text == "let" { TK_LET } else if text == "var" { TK_VAR } else if text == "if" { TK_IF } else if text == "else" { TK_ELSE } else if text == "while" { TK_WHILE } else if text == "for" { TK_FOR } else if text == "in" { TK_IN } else if text == "break" { TK_BREAK } else if text == "continue" { TK_CONTINUE } else if text == "return" { TK_RETURN } else if text == "true" { TK_TRUE } else if text == "false" { TK_FALSE } else if text == "i64" { TK_I64 } else if text == "u64" { TK_U64 } else if text == "bool" { TK_BOOL } else if text == "str" { TK_STR } else { TK_IDENT }
+}
+
+fn single_text(b: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(4)
+    buf.push_byte(b)
+    buf.to_str() ?? ""
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+fn is_alnum(b: u8) -> bool {
+    is_alpha(b) || is_digit(b)
+}
+
+fn digit_value(b: u8, base: u64) -> u64 {
+    let v: u64 = 99
+    if b >= '0' && b <= '9' { v = (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { v = (b - 'a').to_u64() + 10 } else if b >= 'A' && b <= 'F' { v = (b - 'A').to_u64() + 10 }
+    if v < base { v } else { 99 }
+}
+
+fn lex_bump(mut l: Lexer) {
+    l.pos += 1
+    l.col += 1
+}
+
+fn push_token(mut l: Lexer, kind: u64, text: str, num: u64, line: u64, col: u64, length: u64) {
+    l.tokens.push(Token { kind: kind, text: text.clone(), num: num, line: line, col: col, length: length })
+}
+
+fn lex_error(mut l: Lexer, code: str, message: str, hint: str, line: u64, col: u64, length: u64) {
+    l.diags.push(make_diag(code, message, hint, line, col, length))
+}
+
+fn scan_identifier(mut l: Lexer) {
+    let start = l.pos
+    let line = l.line
+    let col = l.col
+    while l.pos < l.n && is_alnum(l.src.byte(l.pos)) {
+        lex_bump(mut l)
+    }
+    let text = l.src[start..l.pos].clone()
+    let kind = keyword_kind(text)
+    push_token(mut l, kind, text, 0, line, col, l.pos - start)
+}
+
+fn scan_number(mut l: Lexer) {
+    let start = l.pos
+    let line = l.line
+    let col = l.col
+    let base: u64 = 10
+    let first = l.src.byte(l.pos)
+    if first == '0' && l.pos + 1 < l.n {
+        let second = l.src.byte(l.pos + 1)
+        if second == 'x' || second == 'X' {
+            base = 16
+            l.pos += 2
+            l.col += 2
+        } else if second == 'b' || second == 'B' {
+            base = 2
+            l.pos += 2
+            l.col += 2
+        } else if second == 'o' || second == 'O' {
+            base = 8
+            l.pos += 2
+            l.col += 2
+        }
+    }
+    let value: u64 = 0
+    let digits: u64 = 0
+    let overflow = false
+    while l.pos < l.n {
+        let b = l.src.byte(l.pos)
+        if b == '_' {
+            lex_bump(mut l)
+        } else if is_alnum(b) {
+            let d = digit_value(b, base)
+            if d == 99 {
+                overflow = true
+                lex_bump(mut l)
+            } else {
+                if value > (U64_MAX_VALUE - d) / base {
+                    overflow = true
+                } else {
+                    value = value * base + d
+                }
+                digits += 1
+                lex_bump(mut l)
+            }
+        } else {
+            break
+        }
+    }
+    let length = l.pos - start
+    let raw = l.src[start..l.pos].clone()
+    if digits == 0 {
+        lex_error(mut l, "NUZ1004", "invalid integer literal: no digits after the base prefix", "write digits after `0x`, `0b`, or `0o`, for example `0xFF`", line, col, length)
+        push_token(mut l, TK_INT, raw, 0, line, col, length)
+    } else if overflow {
+        lex_error(mut l, "NUZ1004", "invalid integer literal: value does not fit in 64 bits", "use a value between 0 and 18446744073709551615", line, col, length)
+        push_token(mut l, TK_INT, raw, 0, line, col, length)
+    } else {
+        push_token(mut l, TK_INT, raw, value, line, col, length)
+    }
+}
+
+fn scan_string(mut l: Lexer) {
+    let start = l.pos
+    let line = l.line
+    let col = l.col
+    lex_bump(mut l)
+    let text = ""
+    let chunk = l.pos
+    let closed = false
+    let bad_escape = false
+    while l.pos < l.n {
+        let b = l.src.byte(l.pos)
+        if b == '"' {
+            if l.pos > chunk {
+                text.push(l.src[chunk..l.pos])
+            }
+            lex_bump(mut l)
+            closed = true
+            break
+        } else if b == '\n' {
+            if l.pos > chunk {
+                text.push(l.src[chunk..l.pos])
+            }
+            break
+        } else if b == '\\' {
+            if l.pos > chunk {
+                text.push(l.src[chunk..l.pos])
+                chunk = l.pos
+            }
+            let esc_line = l.line
+            let esc_col = l.col
+            lex_bump(mut l)
+            if l.pos >= l.n {
+                break
+            }
+            let e = l.src.byte(l.pos)
+            if e == 'n' {
+                text.push("\n")
+                lex_bump(mut l)
+            } else if e == 'r' {
+                text.push("\r")
+                lex_bump(mut l)
+            } else if e == 't' {
+                text.push("\t")
+                lex_bump(mut l)
+            } else if e == '\\' {
+                text.push("\\")
+                lex_bump(mut l)
+            } else if e == '"' {
+                text.push("\"")
+                lex_bump(mut l)
+            } else if e == '0' {
+                text.push("\0")
+                lex_bump(mut l)
+            } else if e == '\n' {
+                text.push("\n")
+                lex_bump(mut l)
+                l.line += 1
+                l.col = 1
+            } else {
+                bad_escape = true
+                let shown = single_text(e)
+                lex_error(mut l, "NUZ1002", "unknown escape sequence `\\$shown` in string literal", "supported escapes are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, and `\\\"`", esc_line, esc_col, 2)
+                lex_bump(mut l)
+            }
+            chunk = l.pos
+        } else {
+            lex_bump(mut l)
+        }
+    }
+    let length = l.pos - start
+    if !closed {
+        lex_error(mut l, "NUZ1001", "unterminated string literal", "add a closing `\"` before the end of the line", line, col, if length > 0 { length } else { 1 })
+    }
+    if closed || bad_escape {
+        push_token(mut l, TK_STRING, text, 0, line, col, length)
+    }
+}
+
+fn scan_block_comment(mut l: Lexer, start_line: u64, start_col: u64, start_pos: u64) {
+    lex_bump(mut l)
+    lex_bump(mut l)
+    let depth: u64 = 1
+    while l.pos < l.n && depth > 0 {
+        let b = l.src.byte(l.pos)
+        if b == '/' && l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '*' {
+            depth += 1
+            lex_bump(mut l)
+            lex_bump(mut l)
+        } else if b == '*' && l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '/' {
+            depth -= 1
+            lex_bump(mut l)
+            lex_bump(mut l)
+        } else if b == '\n' {
+            l.pos += 1
+            l.line += 1
+            l.col = 1
+        } else {
+            lex_bump(mut l)
+        }
+    }
+    if depth > 0 {
+        lex_error(mut l, "NUZ1005", "unterminated block comment", "close the comment with `*/`", start_line, start_col, l.pos - start_pos)
+    }
+}
+
+fn scan_all(mut l: Lexer) {
+    while l.pos < l.n {
+        let b = l.src.byte(l.pos)
+        let line = l.line
+        let col = l.col
+        if b == ' ' || b == '\t' || b == '\r' {
+            lex_bump(mut l)
+        } else if b == '\n' {
+            l.pos += 1
+            l.line += 1
+            l.col = 1
+        } else if b == '/' && l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '/' {
+            while l.pos < l.n && l.src.byte(l.pos) != '\n' {
+                lex_bump(mut l)
+            }
+        } else if b == '/' && l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '*' {
+            scan_block_comment(mut l, line, col, l.pos)
+        } else if is_alpha(b) {
+            scan_identifier(mut l)
+        } else if is_digit(b) {
+            scan_number(mut l)
+        } else if b == '"' {
+            scan_string(mut l)
+        } else if b == ';' {
+            lex_bump(mut l)
+            push_token(mut l, TK_SEMI, ";", 0, line, col, 1)
+        } else if b == '(' {
+            lex_bump(mut l)
+            push_token(mut l, TK_LPAREN, "(", 0, line, col, 1)
+        } else if b == ')' {
+            lex_bump(mut l)
+            push_token(mut l, TK_RPAREN, ")", 0, line, col, 1)
+        } else if b == '{' {
+            lex_bump(mut l)
+            push_token(mut l, TK_LBRACE, "{", 0, line, col, 1)
+        } else if b == '}' {
+            lex_bump(mut l)
+            push_token(mut l, TK_RBRACE, "}", 0, line, col, 1)
+        } else if b == ',' {
+            lex_bump(mut l)
+            push_token(mut l, TK_COMMA, ",", 0, line, col, 1)
+        } else if b == ':' {
+            lex_bump(mut l)
+            push_token(mut l, TK_COLON, ":", 0, line, col, 1)
+        } else if b == '~' {
+            lex_bump(mut l)
+            push_token(mut l, TK_TILDE, "~", 0, line, col, 1)
+        } else if b == '.' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '.' {
+                if l.pos + 2 < l.n && l.src.byte(l.pos + 2) == '=' {
+                    l.pos += 3
+                    l.col += 3
+                    push_token(mut l, TK_DOTDOTEQ, "..=", 0, line, col, 3)
+                } else {
+                    l.pos += 2
+                    l.col += 2
+                    push_token(mut l, TK_DOTDOT, "..", 0, line, col, 2)
+                }
+            } else {
+                let shown = single_text(b)
+                lex_bump(mut l)
+                lex_error(mut l, "NUZ1003", "unexpected character `$shown`", "Nuzzle has no floating-point literals in this version; remove the `.`", line, col, 1)
+            }
+        } else if b == '-' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '>' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_ARROW, "->", 0, line, col, 2)
+            } else if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_MINUSEQ, "-=", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_MINUS, "-", 0, line, col, 1)
+            }
+        } else if b == '+' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_PLUSEQ, "+=", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_PLUS, "+", 0, line, col, 1)
+            }
+        } else if b == '*' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_STAREQ, "*=", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_STAR, "*", 0, line, col, 1)
+            }
+        } else if b == '/' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_SLASHEQ, "/=", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_SLASH, "/", 0, line, col, 1)
+            }
+        } else if b == '%' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_PERCENTEQ, "%=", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_PERCENT, "%", 0, line, col, 1)
+            }
+        } else if b == '=' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_EQ, "==", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_ASSIGN, "=", 0, line, col, 1)
+            }
+        } else if b == '!' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_NE, "!=", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_BANG, "!", 0, line, col, 1)
+            }
+        } else if b == '<' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_LE, "<=", 0, line, col, 2)
+            } else if l.pos + 2 < l.n && l.src.byte(l.pos + 1) == '<' && l.src.byte(l.pos + 2) == '=' {
+                l.pos += 3
+                l.col += 3
+                push_token(mut l, TK_SHLEQ, "<<=", 0, line, col, 3)
+            } else if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '<' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_SHL, "<<", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_LT, "<", 0, line, col, 1)
+            }
+        } else if b == '>' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_GE, ">=", 0, line, col, 2)
+            } else if l.pos + 2 < l.n && l.src.byte(l.pos + 1) == '>' && l.src.byte(l.pos + 2) == '=' {
+                l.pos += 3
+                l.col += 3
+                push_token(mut l, TK_SHREQ, ">>=", 0, line, col, 3)
+            } else if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '>' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_SHR, ">>", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_GT, ">", 0, line, col, 1)
+            }
+        } else if b == '&' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '&' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_LAND, "&&", 0, line, col, 2)
+            } else if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_AMPEQ, "&=", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_AMP, "&", 0, line, col, 1)
+            }
+        } else if b == '|' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '|' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_LOR, "||", 0, line, col, 2)
+            } else if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_PIPEEQ, "|=", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_PIPE, "|", 0, line, col, 1)
+            }
+        } else if b == '^' {
+            if l.pos + 1 < l.n && l.src.byte(l.pos + 1) == '=' {
+                l.pos += 2
+                l.col += 2
+                push_token(mut l, TK_CARETEQ, "^=", 0, line, col, 2)
+            } else {
+                lex_bump(mut l)
+                push_token(mut l, TK_CARET, "^", 0, line, col, 1)
+            }
+        } else {
+            let shown = single_text(b)
+            lex_bump(mut l)
+            lex_error(mut l, "NUZ1003", "unexpected character `$shown` (byte $b)", "remove it, or write strings inside double quotes", line, col, 1)
+        }
+    }
+    push_token(mut l, TK_EOF, "", 0, l.line, l.col, 1)
+}
+
+pub fn lex_source(src: str) -> LexOutput {
+    let l = Lexer {
+        src: src.clone(),
+        n: src.len(),
+        pos: 0,
+        line: 1,
+        col: 1,
+        tokens: [],
+        diags: [],
+    }
+    scan_all(mut l)
+    LexOutput { tokens: l.tokens, diags: l.diags }
+}
+
+test "lexer accepts both punctuation and keywords" {
+    let out = lex_source("fn main() -> i64 { let x = 0xFF + 2 ..= 4 }")
+    assert out.diags.len() == 0
+    assert out.tokens[0].kind == TK_FN
+    assert out.tokens[1].kind == TK_IDENT
+    assert out.tokens[1].text == "main"
+    assert out.tokens[4].kind == TK_ARROW
+    assert out.tokens[5].kind == TK_I64
+}
+
+test "lexer decodes string escapes" {
+    let out = lex_source("\"a\\n\\t\\\"b\\\"\"")
+    assert out.diags.len() == 0
+    assert out.tokens[0].kind == TK_STRING
+    assert out.tokens[0].text == "a\n\t\"b\""
+}
+
+test "lexer reports bad escape and unterminated string" {
+    let a = lex_source("\"bad \\q\"")
+    assert a.diags.len() == 1
+    assert a.diags[0].code == "NUZ1002"
+    let b = lex_source("\"open")
+    assert b.diags.len() == 1
+    assert b.diags[0].code == "NUZ1001"
+}
