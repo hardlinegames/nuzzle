@@ -1,0 +1,7 @@
+Package {
+    name: "nuzzle"
+    version: "26.1.0.10"
+    entry: "nuzzle.main"
+    src: "src"
+    ffi: Ffi {}
+}

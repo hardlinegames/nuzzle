@@ -1,0 +1,9 @@
+.blood/
+/nuz
+*.o
+*.obj
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
