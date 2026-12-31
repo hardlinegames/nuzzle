@@ -1,0 +1,5 @@
+// hello.nuz - the smallest Nuzzle program
+fn main() -> i64 {
+    println("Hello, Nuzzle!")
+    return 0
+}
